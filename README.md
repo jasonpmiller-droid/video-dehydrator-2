@@ -12,7 +12,7 @@ A small local web UI (`vd-web`) shows candidates, folders, the encode queue, rev
 
 ## Credits and origin
 
-Video Dehydrator 2 was inspired by the original Windows **Video Dehydrator** app created by Jason Miller's brother: [Original Video Dehydrator](https://github.com/philipvern-dot/video-dehydrator).
+Video Dehydrator 2 builds on the excellent work done on the original [Video Dehydrator](https://github.com/philipvern-dot/video-dehydrator).
 
 The original app introduced the core idea and much of the decision logic that this project carries forward: walking a library, comparing each file's size per hour against a resolution-scaled budget, classifying files as bloated or shrinkable, and shrinking them while keeping the originals recoverable. Several parts of this codebase are direct descendants of that design (for example the budget anchors, the bloat decision ladder, and the list of scanned video extensions, which are noted in the source as coming from the original `Engine.ps1`).
 
@@ -77,12 +77,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## Prerequisites
 
-- macOS on Apple Silicon (VideoToolbox HEVC/H.264 hardware encoding; the code also uses `ioreg` for power telemetry), or a Linux distribution (telemetry comes from `/sys/class/hwmon` and, if present, `nvidia-smi`).
+- macOS or Linux.
 - `python3` 3.11 or newer (configuration is read with the standard-library `tomllib`). The Homebrew path `/opt/homebrew/bin/python3` is assumed by the LaunchDaemon templates.
 - `ffmpeg` and `ffprobe` configured in `[paths]`, placed in `<repo>/tools/`, or on `PATH`, built with:
   - `libvmaf` (quality scoring),
-  - `hevc_videotoolbox` and `h264_videotoolbox` (macOS) or `hevc_nvenc` and `h264_nvenc` (optional, NVIDIA GPUs),
-  - `libx265` and `libx264`,
+  - `libx265` and `libx264` (CPU encoders, used as the fallback everywhere),
+  - optional hardware acceleration: Apple VideoToolbox (`hevc_videotoolbox` / `h264_videotoolbox`) on macOS, or NVIDIA NVENC (`hevc_nvenc` / `h264_nvenc`) on systems with a supported NVIDIA GPU,
   - ideally Apple AudioToolbox AAC (`aac_at`); the native `aac` encoder is used as a fallback.
 - Optional on macOS: `smctemp` (Homebrew) for CPU/GPU temperatures in the dashboard.
 
