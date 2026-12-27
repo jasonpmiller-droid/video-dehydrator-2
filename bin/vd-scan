@@ -359,9 +359,9 @@ def scan_root(conn, root: str, ffprobe: str, picks: dict[str, str], limit: int,
                 scale=dec.scale,
                 target_kbps=dec.target_kbps,
                 budget_gibph=dec.budget_gibph,
-                actual_gibph=dec.actual_gibph,
-                over_ratio=dec.over_ratio,
-                est_bytes=dec.est_bytes,
+                gibph=dec.gibph,
+                estimate_bytes=dec.estimate_bytes,
+                estimate_rough=dec.estimate_rough,
             )
         pending_ops.append(("file_dec", path_str, root, probe, mtime, dec, stamp_info, dw, dinfo))
 
