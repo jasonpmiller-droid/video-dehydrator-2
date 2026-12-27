@@ -19,6 +19,10 @@ config.toml.bak
 com.example.*.plist
 com.*.vd-*.plist
 
+# Locally rendered plists and config previews from scripts/install.sh
+launchd/generated/
+.config.toml.new.*
+
 # Lock files
 *.lock
 

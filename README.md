@@ -68,6 +68,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 - **Audio and subtitle policies.** Heavy Audio badges, optional language filtering, optional compression of heavy audio to AAC, and a per-job track decision modal.
 - **Rolling auto-queue** with safety gates: potential savings %, pending-review limit, workspace free space, writable folders, HDR/Dolby Vision hold, settle time, and prior-attempt history.
 
+## Platform Support & Roadmap
+
+- **Current release:** macOS on Apple Silicon. Encoding uses the hardware `hevc_videotoolbox` / `h264_videotoolbox` encoders by default, with CPU `libx265` / `libx264` as fallback.
+- **Planned next:** distro-agnostic **Linux** support that is portable across distributions rather than tied to Debian, using CPU `libx265` / `libx264` and non-VideoToolbox hardware encoders (VAAPI, NVENC, QSV) where available. **Windows** support is planned after Linux.
+- The core requirements are Python 3.11+ and `ffmpeg`/`ffprobe` with `libvmaf`; systems without VideoToolbox can use the CPU encoders.
+
 ## Prerequisites
 
 - macOS on Apple Silicon (VideoToolbox HEVC/H.264 hardware encoding; the code also uses `ioreg` for power telemetry).
@@ -86,6 +92,32 @@ Check your ffmpeg build:
 ffmpeg -hide_banner -filters | grep libvmaf
 ffmpeg -hide_banner -encoders | grep -E 'videotoolbox|libx265|libx264|aac_at'
 ```
+
+## Quick Install (macOS / Apple Silicon)
+
+From a checkout of this repository, run the installer:
+
+```bash
+git clone https://github.com/jasonpmiller-droid/video-dehydrator-2.git ~/vd
+cd ~/vd
+./scripts/install.sh
+```
+
+`scripts/install.sh` checks macOS and Apple Silicon, checks for Homebrew, `python3` 3.11+, `ffmpeg`/`ffprobe`, the `libvmaf` filter, and the `hevc_videotoolbox` encoder (and offers `brew install python ffmpeg` if something is missing). It then asks for your media root folder(s), staging directory (default `<repo>/work`), dashboard port (default `8090`), and daily scan time (default `03:00`), and writes `config.toml` from `config.toml.example` with comments preserved. An existing `config.toml` is never replaced unless you agree, and it is backed up to `config.toml.bak` first.
+
+Finally it asks how the background services should run:
+
+| Choice | What it does |
+| --- | --- |
+| **Run as current user (Requires login)** | Renders `com.videodehydrator.vd-{web,scan,encode}.plist` (without `UserName`) and offers to install them into `~/Library/LaunchAgents/` and load them with `launchctl bootstrap gui/$(id -u)`. No `sudo`. The services run only while you are logged in. |
+| **Run as system service (Requires privileged installation)** | Renders the same plists with `<key>UserName</key>` set to your user into `launchd/generated/system/`, then offers to install them into `/Library/LaunchDaemons/` with `sudo` (`sudo install -m 644 -o root -g wheel ...` and `sudo launchctl bootstrap system ...`), or prints those commands so you can run them yourself. Starts at boot, even with nobody logged in. |
+| **Skip service setup (run manually in foreground)** | Prints the foreground commands for `bin/vd-scan`, `bin/vd-web`, and `bin/vd-encode --daemon`. |
+
+Useful options: `--help`, `--dry-run` (renders into `launchd/generated/` without changing `config.toml` or `launchd`), `--mode user|system|manual`, `--roots`, `--staging`, `--port`, `--scan-time`, and `--yes` for non-interactive runs. Rendered plists in `launchd/generated/` are git-ignored.
+
+If your media lives on a network share or in a protected folder, grant **Full Disk Access** to the services (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+
+### Manual install
 
 ## Quickstart
 
