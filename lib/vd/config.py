@@ -4,7 +4,9 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
-SUPPORTED_PRESETS = ("auto", "vt_h265_10bit", "vt_h264", "x265_10bit", "x264")
+from vd.platform import find_tool, host_default_preset, is_hw_preset, tool_from_config  # noqa: F401
+
+SUPPORTED_PRESETS = ("auto", "vt_h265_10bit", "vt_h264", "nvenc_h265_10bit", "nvenc_h264", "x265_10bit", "x264")
 SUPPORTED_X265_TUNES = ("", "grain", "animation")
 SUPPORTED_X264_TUNES = ("", "film", "animation", "grain", "fastdecode")
 
@@ -13,6 +15,8 @@ ENCODE_DEFAULTS = {
     "algo_version": 1,
     "vt_h265_q": 65,
     "vt_h264_q": 65,
+    "nvenc_hevc_cq": 24,
+    "nvenc_h264_cq": 22,
     "x265_crf": 19,
     "x265_preset": "slow",
     "x265_tune": "",
@@ -34,7 +38,8 @@ ENCODE_DEFAULTS = {
     "min_free_gb": 50,
     "stall_timeout_sec": 600,
     "max_workers": 2,
-    "max_vt_encodes": 1,
+    "max_hw_encodes": 1,
+    "max_vt_encodes": 1,  # legacy alias of max_hw_encodes
     "max_cpu_encodes": 1,
     "audio_warn_pct_sd": 25,
     "audio_warn_pct_720": 20,
@@ -84,8 +89,8 @@ def encode_config(cfg: dict) -> dict:
     """Return normalized [encode] settings with defaults."""
     raw = cfg.get("encode", {}) or {}
     out = dict(ENCODE_DEFAULTS)
-    preset = str(raw.get("default_preset", out["default_preset"]) or out["default_preset"])
-    out["default_preset"] = preset if preset in SUPPORTED_PRESETS else "vt_h265_10bit"
+    preset = str(raw.get("default_preset") or "")
+    out["default_preset"] = preset if preset in SUPPORTED_PRESETS else host_default_preset(cfg)
     for k in ("algo_version", "vt_h265_q", "vt_h264_q", "x265_crf", "x264_crf", "vmaf_samples", "vmaf_sample_sec",
               "staging_cap_gb", "min_free_gb", "stall_timeout_sec"):
         try:
@@ -136,7 +141,20 @@ def encode_config(cfg: dict) -> dict:
         out["vmaf_auto_p5"] = out["vmaf_min_p5"]
     out["staging_dir"] = str(raw.get("staging_dir", out["staging_dir"]) or str(Path.home() / "vd" / "work"))
     out["algo_version"] = max(1, int(out.get("algo_version", 1) or 1))
-    for k in ("max_workers", "max_vt_encodes", "max_cpu_encodes"):
+    for k in ("nvenc_hevc_cq", "nvenc_h264_cq"):
+        try:
+            v = int(raw.get(k, out[k]))
+        except (TypeError, ValueError):
+            v = out[k]
+        out[k] = max(1, min(51, v))
+    # max_hw_encodes wins; legacy max_vt_encodes still works for older configs.
+    hw_key = "max_hw_encodes" if raw.get("max_hw_encodes") is not None else "max_vt_encodes"
+    try:
+        hw = int(raw.get(hw_key, out["max_hw_encodes"]))
+    except (TypeError, ValueError):
+        hw = out["max_hw_encodes"]
+    out["max_hw_encodes"] = out["max_vt_encodes"] = max(1, min(4, hw))
+    for k in ("max_workers", "max_cpu_encodes"):
         try:
             v = int(raw.get(k, out[k]))
         except (TypeError, ValueError):

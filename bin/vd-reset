@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3
+#!/usr/bin/env python3
 """vd-reset — Master cleanup & reset CLI for Video Dehydrator 2.
 
 Defaults to --dry-run unless --yes is explicitly passed.

@@ -21,6 +21,10 @@ com.*.vd-*.plist
 
 # Locally rendered plists and config previews from scripts/install.sh
 launchd/generated/
+systemd/generated/
+
+# Local tool binaries (e.g. a static ffmpeg build with libvmaf)
+tools/
 .config.toml.new.*
 
 # Lock files

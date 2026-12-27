@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-# Video Dehydrator 2 installer for macOS (Apple Silicon).
+# Video Dehydrator 2 installer for macOS (Apple Silicon) and Linux.
 #
 # Checks prerequisites, writes config.toml from config.toml.example, and
 # optionally sets up the three background services:
 #   1. Run as current user (Requires login)                  -> ~/Library/LaunchAgents
 #   2. Run as system service (Requires privileged installation) -> /Library/LaunchDaemons
 #   3. Skip service setup (run manually in foreground)
+# On Linux the same choices use systemd: ~/.config/systemd/user or /etc/systemd/system.
 #
 # Written for the bash 3.2 that ships with macOS (no associative arrays, no mapfile).
 set -euo pipefail
 
-VERSION="1.0"
+VERSION="1.1"
 LABEL_PREFIX="com.videodehydrator"
 SERVICES="web scan encode"
 
@@ -57,17 +58,16 @@ run() {
 
 usage() {
   cat <<EOF
-Video Dehydrator 2 installer (macOS / Apple Silicon) v$VERSION
+Video Dehydrator 2 installer (macOS / Apple Silicon and Linux) v$VERSION
 
 Usage: ./scripts/install.sh [options]
 
 Options:
   -h, --help              Show this help and exit.
-  -n, --dry-run           Show what would be done. Renders config and plists into
-                          launchd/generated/ (or --render-dir) but never writes
-                          config.toml, never installs packages, and never touches
-                          launchd or uses sudo. Also lets the script run on a
-                          non-macOS host for testing.
+  -n, --dry-run           Show what would be done. Renders config and service files
+                          into launchd/generated/ or systemd/generated/ (or --render-dir)
+                          but never writes config.toml, never installs packages, and
+                          never touches launchd/systemd or uses sudo.
       --mode MODE         Service mode: user | system | manual
                             user   = Run as current user (Requires login)
                             system = Run as system service (Requires privileged installation)
@@ -76,14 +76,14 @@ Options:
       --staging DIR       Staging directory (default: <repo>/work).
       --port PORT         Dashboard port (default: 8090).
       --scan-time HH:MM   Daily scan time, 24-hour (default: 03:00).
-      --render-dir DIR    Where rendered plists/config previews go
-                          (default: <repo>/launchd/generated).
+      --render-dir DIR    Where rendered service files/config previews go
+                          (default: <repo>/launchd/generated or <repo>/systemd/generated).
       --overwrite-config  If config.toml exists, back it up to config.toml.bak
                           and replace it (otherwise you are asked; default: keep).
   -y, --yes               Non-interactive: accept defaults, do not install
                           Homebrew packages, and do not load services (rendered
                           plists and the exact commands are printed instead).
-      --force             Continue even if this is not macOS.
+      --force             Continue even if prerequisites are missing.
 
 Without options the installer is interactive and asks before changing anything.
 EOF
@@ -184,14 +184,23 @@ step "Checking platform"
 OS_NAME="$(uname -s)"
 ARCH="$(uname -m)"
 IS_MAC=1
-if [ "$OS_NAME" != "Darwin" ]; then
+IS_LINUX=0
+if [ "$OS_NAME" = "Linux" ]; then
+  IS_MAC=0
+  IS_LINUX=1
+  DISTRO="$( (. /etc/os-release 2>/dev/null && printf '%s' "${PRETTY_NAME:-}") || true)"
+  ok "Linux${DISTRO:+ ($DISTRO)} $ARCH"
+  if [ -z "$RENDER_DIR_ARG" ]; then
+    GEN_DIR="$REPO_DIR/systemd/generated"
+  fi
+elif [ "$OS_NAME" != "Darwin" ]; then
   IS_MAC=0
   if [ "$FORCE" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
     warn "This is $OS_NAME, not macOS. Continuing only because --force/--dry-run was given (testing)."
     warn "launchd service installation is disabled on non-macOS hosts."
   else
-    info "Video Dehydrator 2: this initial release targets macOS (Apple Silicon)."
-    info "Linux and Windows support is on the roadmap. Nothing was changed."
+    info "Video Dehydrator 2: this release targets macOS (Apple Silicon) and Linux."
+    info "Windows support is on the roadmap. Nothing was changed."
     info "(Use --dry-run to preview the generated configuration on this host.)"
     exit 0
   fi
@@ -212,6 +221,117 @@ fi
 # ---------------------------------------------------------------------------
 step "Checking prerequisites"
 
+linux_pkg_hints() {
+  info "    Debian/Ubuntu: sudo apt install python3 ffmpeg"
+  info "    Fedora/RHEL:   sudo dnf install python3 ffmpeg"
+  info "    Arch:          sudo pacman -S python ffmpeg"
+}
+
+linux_vmaf_hint() {
+  info "    VMAF quality gating needs an ffmpeg built with libvmaf, which many distro packages omit."
+  info "    Place a static ffmpeg build that includes libvmaf in this checkout's tools/ directory;"
+  info "    it is detected automatically and leaves the system ffmpeg untouched:"
+  info "      mkdir -p \"$REPO_DIR/tools\""
+  info "      # copy the static build's ffmpeg and ffprobe binaries to:"
+  info "      #   $REPO_DIR/tools/ffmpeg"
+  info "      #   $REPO_DIR/tools/ffprobe"
+  info "    One source of such builds is https://github.com/BtbN/FFmpeg-Builds/releases"
+  info "    (the linux64-gpl archives). Then re-run ./scripts/install.sh."
+}
+
+linux_find_tool() {
+  if [ -x "$REPO_DIR/tools/$1" ]; then
+    printf '%s' "$REPO_DIR/tools/$1"
+  else
+    command -v "$1" 2>/dev/null || true
+  fi
+}
+
+linux_prereqs() {
+  PYTHON_BIN=""
+  local cand
+  for cand in python3 python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$cand" >/dev/null 2>&1 &&
+       "$cand" -c 'import sys; assert sys.version_info >= (3, 11)' >/dev/null 2>&1; then
+      PYTHON_BIN="$(command -v "$cand")"
+      break
+    fi
+  done
+  if [ -n "$PYTHON_BIN" ]; then
+    ok "python $("$PYTHON_BIN" -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])') ($PYTHON_BIN)"
+  else
+    fail "python3 >= 3.11 not found (needed for the standard-library tomllib module)"
+    linux_pkg_hints
+    die "python3 >= 3.11 is required."
+  fi
+
+  FFMPEG_BIN="$(linux_find_tool ffmpeg)"
+  FFPROBE_BIN="$(linux_find_tool ffprobe)"
+  if [ -n "$FFMPEG_BIN" ] && [ -n "$FFPROBE_BIN" ]; then
+    ok "ffmpeg:  $FFMPEG_BIN"
+    ok "ffprobe: $FFPROBE_BIN"
+  else
+    fail "ffmpeg and/or ffprobe not found in $REPO_DIR/tools or on PATH"
+    linux_pkg_hints
+    linux_vmaf_hint
+    if [ "$DRY_RUN" -eq 1 ] || [ "$FORCE" -eq 1 ]; then
+      warn "ffmpeg/ffprobe missing; continuing for testing only."
+      FFMPEG_BIN="${FFMPEG_BIN:-ffmpeg}"
+      FFPROBE_BIN="${FFPROBE_BIN:-ffprobe}"
+      return 0
+    fi
+    die "ffmpeg and ffprobe are required."
+  fi
+
+  local filters encoders enc
+  filters="$("$FFMPEG_BIN" -hide_banner -filters 2>/dev/null || true)"
+  encoders="$("$FFMPEG_BIN" -hide_banner -encoders 2>/dev/null || true)"
+  if printf '%s\n' "$filters" | grep -qw libvmaf; then
+    ok "ffmpeg has the libvmaf filter (quality scoring)"
+  else
+    fail "ffmpeg does not list the libvmaf filter. VMAF quality checks will fail."
+    linux_vmaf_hint
+    if [ "$DRY_RUN" -eq 0 ] && [ "$FORCE" -eq 0 ]; then
+      confirm "Continue anyway without libvmaf?" n || die "an ffmpeg with libvmaf is required (or pass --force)."
+    fi
+  fi
+
+  local found=0
+  if printf '%s\n' "$encoders" | grep -q " hevc_nvenc "; then
+    if "$FFMPEG_BIN" -hide_banner -v error -nostdin -f lavfi -i color=c=black:s=256x256:r=25 \
+         -frames:v 1 -c:v hevc_nvenc -pix_fmt p010le -f null - >/dev/null 2>&1; then
+      ok "hevc_nvenc works (NVIDIA hardware 10-bit HEVC)"
+      found=1
+    else
+      warn "hevc_nvenc is listed by ffmpeg but could not open an NVIDIA encoder on this host"
+      warn "(no NVIDIA GPU, or a driver too old for this ffmpeg build). CPU encoders will be used."
+    fi
+  else
+    info "  [--]   hevc_nvenc not available in this ffmpeg"
+  fi
+  for enc in hevc_vaapi hevc_qsv; do
+    if printf '%s\n' "$encoders" | grep -q " $enc "; then
+      info "  [--]   $enc is listed by ffmpeg (not used yet; NVENC or CPU encoders are used)"
+    else
+      info "  [--]   $enc not available in this ffmpeg"
+    fi
+  done
+  for enc in libx265 libx264; do
+    if printf '%s\n' "$encoders" | grep -q " $enc "; then
+      ok "$enc CPU encoder"
+      found=1
+    else
+      warn "ffmpeg does not list $enc (CPU encoder)."
+    fi
+  done
+  if [ "$found" -eq 0 ]; then
+    warn "No usable video encoder was found (hevc_nvenc, libx265, libx264)."
+  fi
+}
+
+if [ "$IS_LINUX" -eq 1 ]; then
+linux_prereqs
+else
 HAVE_BREW=0
 if command -v brew >/dev/null 2>&1; then
   HAVE_BREW=1
@@ -302,6 +422,7 @@ fi
 PYTHON_BIN="$(command -v python3)"
 FFMPEG_BIN="$(command -v ffmpeg 2>/dev/null || printf '/opt/homebrew/bin/ffmpeg')"
 FFPROBE_BIN="$(command -v ffprobe 2>/dev/null || printf '/opt/homebrew/bin/ffprobe')"
+fi
 RUN_USER="${USER:-$(id -un)}"
 RUN_HOME="${HOME:-$(eval echo "~$RUN_USER")}"
 
@@ -546,7 +667,11 @@ if [ "$WRITE_CONFIG" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then
   info "  media roots: ${ROOTS[*]}"
   info "  staging dir: $STAGING"
   info "  dashboard:   port $PORT"
-  printf '  daily scan:  %02d:%02d (set in the scan service plist)\n' "$SCAN_HOUR" "$SCAN_MIN"
+  if [ "$IS_LINUX" -eq 1 ]; then
+    printf '  daily scan:  %02d:%02d (set in vd-scan.timer)\n' "$SCAN_HOUR" "$SCAN_MIN"
+  else
+    printf '  daily scan:  %02d:%02d (set in the scan service plist)\n' "$SCAN_HOUR" "$SCAN_MIN"
+  fi
   if [ "$DRY_RUN" -eq 0 ] && [ -n "$STAGING" ]; then
     mkdir -p "$STAGING"
   fi
@@ -644,6 +769,232 @@ render_mode() {
 # ---------------------------------------------------------------------------
 step "Background services"
 
+print_manual() {
+  info "Run these in separate terminals (or with nohup) from $REPO_DIR:"
+  info ""
+  info "  bin/vd-scan --config config.toml"
+  info "  bin/vd-web --config config.toml"
+  info "  bin/vd-encode --config config.toml --daemon"
+}
+
+SYSTEMD_UNITS="vd-web.service vd-encode.service vd-scan.service vd-scan.timer"
+SYSTEMD_ENABLE="vd-web vd-encode vd-scan.timer"
+
+# Escape a value for a systemd unit file (% is a specifier).
+sd_escape() { printf '%s' "$1" | sed -e 's/%/%%/g'; }
+# Quote one ExecStart argument.
+sd_arg() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/%/%%/g' -e 's/\$/$$/g')"; }
+
+render_systemd_unit() {
+  local unit="$1" kind="$2" out="$3"
+  local svc type="simple" extra="" lifecycle="" install="" user_line="" wanted="default.target"
+  local repo path_env
+  repo="$(sd_escape "$REPO_DIR")"
+  if [ "$unit" = "vd-scan.timer" ]; then
+    cat > "$out" <<EOF
+[Unit]
+Description=Video Dehydrator 2 daily library scan
+
+[Timer]
+OnCalendar=*-*-* $(printf '%02d:%02d:00' "$SCAN_HOUR" "$SCAN_MIN")
+Persistent=true
+Unit=vd-scan.service
+
+[Install]
+WantedBy=timers.target
+EOF
+    return 0
+  fi
+  svc="${unit#vd-}"
+  svc="${svc%.service}"
+  if [ "$kind" = "system" ]; then
+    user_line="User=$RUN_USER
+"
+    wanted="multi-user.target"
+  fi
+  case "$svc" in
+    scan)
+      type="oneshot"
+      lifecycle="Nice=10"
+      ;;
+    encode)
+      extra=" --daemon"
+      lifecycle="Restart=always
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=60"
+      ;;
+    *)
+      lifecycle="Restart=always
+RestartSec=10"
+      ;;
+  esac
+  if [ "$svc" != "scan" ]; then
+    install="
+[Install]
+WantedBy=$wanted
+"
+  fi
+  local d seen=":"
+  path_env=""
+  for d in "$REPO_DIR/tools" "$(dirname "$PYTHON_BIN")" "$(dirname "$FFMPEG_BIN")" "$RUN_HOME/.local/bin" /usr/local/bin /usr/bin /bin; do
+    case "$d" in /*) ;; *) continue ;; esac
+    case "$seen" in *":$d:"*) continue ;; esac
+    seen="$seen$d:"
+    path_env="${path_env:+$path_env:}$d"
+  done
+  path_env="$(sd_escape "$path_env")"
+  cat > "$out" <<EOF
+[Unit]
+Description=Video Dehydrator 2 $svc
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=$type
+${user_line}WorkingDirectory=$repo
+Environment="PATH=$path_env"
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$(sd_arg "$PYTHON_BIN") -u $(sd_arg "$REPO_DIR/bin/vd-$svc") --config $(sd_arg "$CONFIG")$extra
+StandardOutput=append:$repo/$svc.log
+StandardError=append:$repo/$svc.err
+$lifecycle
+$install
+EOF
+}
+
+render_systemd_mode() {
+  local kind="$1" unit
+  mkdir -p "$GEN_DIR/$kind"
+  for unit in $SYSTEMD_UNITS; do
+    render_systemd_unit "$unit" "$kind" "$GEN_DIR/$kind/$unit"
+  done
+  ok "rendered $kind systemd units in $GEN_DIR/$kind/"
+  if command -v systemd-analyze >/dev/null 2>&1; then
+    local vout vflag="--system"
+    [ "$kind" = "user" ] && vflag="--user"
+    if vout="$(cd "$GEN_DIR/$kind" && systemd-analyze "$vflag" verify ./vd-web.service ./vd-encode.service ./vd-scan.service ./vd-scan.timer 2>&1)"; then
+      ok "systemd-analyze verify passed for the $kind units"
+    else
+      warn "systemd-analyze verify reported: $vout"
+    fi
+  fi
+}
+
+linux_services() {
+  local user_dir="${XDG_CONFIG_HOME:-$RUN_HOME/.config}/systemd/user"
+  local unit choice linger cmds=""
+  if ! command -v systemctl >/dev/null 2>&1 && [ "$DRY_RUN" -eq 0 ]; then
+    warn "systemd (systemctl) was not found on this host. Skipping service setup."
+    print_manual
+    return 0
+  fi
+  if [ -z "$MODE" ]; then
+    if [ "$INTERACTIVE" -eq 1 ]; then
+      info "How should Video Dehydrator run in the background?"
+      info ""
+      info "  1) Run as current user (Requires login / systemd linger)"
+      info "     systemd user units in ~/.config/systemd/user. No sudo. Runs while you are logged in,"
+      info "     or always if systemd linger is enabled for your user."
+      info "  2) Run as system service (Requires privileged installation)"
+      info "     systemd system units in /etc/systemd/system, running as $RUN_USER. Uses sudo. Starts at boot."
+      info "  3) Skip service setup (run manually in foreground)"
+      info ""
+      while :; do
+        choice="$(ask "Choose 1, 2, or 3" "3")"
+        case "$choice" in
+          1) MODE=user; break ;;
+          2) MODE=system; break ;;
+          3) MODE=manual; break ;;
+          *) warn "Please enter 1, 2, or 3." ;;
+        esac
+      done
+    elif [ "$DRY_RUN" -eq 1 ]; then
+      MODE=both
+    else
+      MODE=manual
+      info "No --mode given and not running interactively: skipping service setup."
+    fi
+  fi
+
+  case "$MODE" in
+    both)
+      render_systemd_mode user
+      render_systemd_mode system
+      info "(dry run) rendered both service modes; nothing was installed or enabled."
+      ;;
+    manual)
+      info "Skip service setup (run manually in foreground)"
+      print_manual
+      ;;
+    user)
+      info "Run as current user (Requires login / systemd linger)"
+      render_systemd_mode user
+      linger=""
+      if command -v loginctl >/dev/null 2>&1; then
+        linger="$(loginctl show-user "$RUN_USER" --property=Linger --value 2>/dev/null || true)"
+      fi
+      if [ "$linger" = "yes" ]; then
+        ok "systemd linger is enabled for $RUN_USER; user services keep running after logout."
+      else
+        warn "systemd linger is not enabled for $RUN_USER; user services stop when you log out."
+        info "    To keep them running without a login: sudo loginctl enable-linger $RUN_USER"
+      fi
+      if [ "$DRY_RUN" -eq 1 ]; then
+        info "(dry run) would install into $user_dir and offer:"
+        info "  systemctl --user daemon-reload"
+        info "  systemctl --user enable --now $SYSTEMD_ENABLE"
+        return 0
+      fi
+      mkdir -p "$user_dir"
+      for unit in $SYSTEMD_UNITS; do
+        if [ -f "$user_dir/$unit" ] && ! cmp -s "$GEN_DIR/user/$unit" "$user_dir/$unit"; then
+          cp -p "$user_dir/$unit" "$user_dir/$unit.bak"
+          warn "backed up existing $user_dir/$unit to $unit.bak"
+        fi
+        run install -m 644 "$GEN_DIR/user/$unit" "$user_dir/$unit"
+      done
+      if [ "$INTERACTIVE" -eq 1 ] && confirm "Enable and start the user services now (systemctl --user enable --now $SYSTEMD_ENABLE)?" y; then
+        run systemctl --user daemon-reload
+        run systemctl --user enable --now $SYSTEMD_ENABLE
+        ok "systemd user services enabled."
+      else
+        info "Units are in $user_dir but were not started. To start them:"
+        info "  systemctl --user daemon-reload"
+        info "  systemctl --user enable --now $SYSTEMD_ENABLE"
+      fi
+      ;;
+    system)
+      info "Run as system service (Requires privileged installation)"
+      render_systemd_mode system
+      for unit in $SYSTEMD_UNITS; do
+        cmds="${cmds}  sudo install -m 644 -o root -g root \"$GEN_DIR/system/$unit\" /etc/systemd/system/$unit
+"
+      done
+      cmds="${cmds}  sudo systemctl daemon-reload
+  sudo systemctl enable --now $SYSTEMD_ENABLE
+"
+      if [ "$DRY_RUN" -eq 1 ]; then
+        info "(dry run) would offer to install into /etc/systemd/system with sudo:"
+        printf '%s' "$cmds"
+      elif [ "$INTERACTIVE" -eq 1 ] && confirm "Install into /etc/systemd/system and start now (runs sudo)?" n; then
+        for unit in $SYSTEMD_UNITS; do
+          run sudo install -m 644 -o root -g root "$GEN_DIR/system/$unit" "/etc/systemd/system/$unit"
+        done
+        run sudo systemctl daemon-reload
+        run sudo systemctl enable --now $SYSTEMD_ENABLE
+        ok "systemd system services enabled. They start at boot without a login."
+      else
+        info "Not installed. To install, run these commands yourself:"
+        printf '%s' "$cmds"
+      fi
+      ;;
+  esac
+}
+
+if [ "$IS_LINUX" -eq 1 ]; then
+linux_services
+else
 if [ -z "$MODE" ]; then
   if [ "$INTERACTIVE" -eq 1 ]; then
     info "How should Video Dehydrator run in the background?"
@@ -671,14 +1022,6 @@ if [ -z "$MODE" ]; then
     info "No --mode given and not running interactively: skipping service setup."
   fi
 fi
-
-print_manual() {
-  info "Run these in separate terminals (or with nohup) from $REPO_DIR:"
-  info ""
-  info "  bin/vd-scan --config config.toml"
-  info "  bin/vd-web --config config.toml"
-  info "  bin/vd-encode --config config.toml --daemon"
-}
 
 UID_NUM="$(id -u)"
 if [ "$DRY_RUN" -eq 1 ]; then skip_note="(dry run)"; else skip_note="(non-macOS)"; fi
@@ -754,6 +1097,7 @@ case "$MODE" in
     fi
     ;;
 esac
+fi
 
 # ---------------------------------------------------------------------------
 # 6. Post-install verification
@@ -793,9 +1137,14 @@ for svc in $SERVICES; do
 done
 
 step "Next steps"
-info "  * If your media is on a network share or in a protected folder, grant Full Disk Access to"
-info "    /bin/zsh and the Python interpreter used by the services (System Settings > Privacy &"
-info "    Security > Full Disk Access). See docs/OPERATIONS.md."
+if [ "$IS_LINUX" -eq 1 ]; then
+  info "  * Make sure $RUN_USER can read (and, for swaps, write) the media roots, and that network"
+  info "    shares are mounted before the services start. See docs/OPERATIONS.md."
+else
+  info "  * If your media is on a network share or in a protected folder, grant Full Disk Access to"
+  info "    /bin/zsh and the Python interpreter used by the services (System Settings > Privacy &"
+  info "    Security > Full Disk Access). See docs/OPERATIONS.md."
+fi
 info "  * Try a first scan:  bin/vd-scan --config config.toml"
 info "  * Leave rolling auto-queue off until you have checked Preview Auto-Queue in Settings."
 info ""

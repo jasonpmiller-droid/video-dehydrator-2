@@ -1,0 +1,11 @@
+# Video Dehydrator 2 daily scan timer. Enable vd-scan.timer, not vd-scan.service.
+[Unit]
+Description=Video Dehydrator 2 daily library scan
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+Unit=vd-scan.service
+
+[Install]
+WantedBy=timers.target

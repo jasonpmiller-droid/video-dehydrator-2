@@ -41,12 +41,14 @@ Only `bloated` and `shrink` are candidates for encoding and for auto-queue.
 
 ## 2. Presets and Stage 2 `auto` pre-analysis
 
-Supported presets: `auto`, `vt_h265_10bit`, `vt_h264`, `x265_10bit`, `x264`.
+Supported presets: `auto`, `vt_h265_10bit`, `vt_h264`, `nvenc_h265_10bit`, `nvenc_h264`, `x265_10bit`, `x264`. The dashboard lists only the presets detected on the current host.
 
 | Preset | Encoder | Notes |
 | --- | --- | --- |
 | `vt_h265_10bit` | `hevc_videotoolbox`, `main10`, `p010le`, `hvc1` tag | Quality `-q:v` from `vt_h265_q` (default 65). |
 | `vt_h264` | `h264_videotoolbox` | Quality `-q:v` from `vt_h264_q` (default 65). |
+| `nvenc_h265_10bit` | `hevc_nvenc`, `main10`, `p010le`, `hvc1` tag | VBR constant quality `-cq` from `nvenc_hevc_cq` (default 24), `-b:v 0`, preset `p6`, `qres` multipass, spatial and temporal AQ. |
+| `nvenc_h264` | `h264_nvenc`, `yuv420p` | VBR constant quality `-cq` from `nvenc_h264_cq` (default 22), `-b:v 0`, preset `p6`, spatial and temporal AQ. |
 | `x265_10bit` | `libx265`, `yuv420p10le` | CRF `x265_crf` (default 19), speed `x265_preset` (default `slow`), optional tune `grain` or `animation`. |
 | `x264` | `libx264`, `yuv420p` | CRF `x264_crf` (default 22), speed `x264_preset` (default `medium`), optional tune `film`, `animation`, `grain`, `fastdecode`. |
 
@@ -59,8 +61,8 @@ When the job preset is `auto` (the default), the job first runs Stage 2 pre-anal
 1. Extract sample clips by stream copy: three 10-second clips at 20%, 50%, and 80% of the duration for files of 60 seconds or longer; one shorter clip for short files.
 2. Estimate the video and non-video portions of the file from the sample sizes.
 3. Try candidates in order, scoring each on the samples with VMAF:
-   1. VideoToolbox HEVC 10-bit, `q=55`.
-   2. VideoToolbox HEVC 10-bit, `q=65` — only if step 1 failed the VMAF floor.
+   1. Hardware HEVC 10-bit: VideoToolbox `q=55` on macOS, or NVENC `cq=26` on other hosts with a working NVIDIA encoder. Skipped when no hardware encoder is available.
+   2. A higher-quality hardware retry (VideoToolbox `q=65` or NVENC `cq=22`) — only if step 1 failed the VMAF floor.
    3. CPU `x265_10bit`, `crf=21`, `medium`.
    4. CPU `x264`, `crf=21`, `medium`.
 4. A trial passes if sample VMAF mean ≥ `vmaf_min_mean`, P5 ≥ `vmaf_min_p5`, and predicted savings ≥ `min_save_pct`. The first passing trial wins and its preset and quality are used for the full encode.
@@ -69,9 +71,9 @@ When the job preset is `auto` (the default), the job first runs Stage 2 pre-anal
 ## 3. Worker pool
 
 - `max_workers` (1–4, default 2): job slots. Slots overlap analysis, checks, and VMAF.
-- `max_vt_encodes` (1–4, default 1): simultaneous VideoToolbox encodes.
+- `max_hw_encodes` (1–4, default 1): simultaneous hardware encodes (VideoToolbox, NVENC). The legacy `max_vt_encodes` key is still accepted.
 - `max_cpu_encodes` (1–4, default 1): simultaneous x265/x264 encodes.
-- A job waiting for an encoder slot shows stage `waiting_vt` or `waiting_cpu`.
+- A job waiting for an encoder slot shows stage `waiting_hw` or `waiting_cpu`.
 - Pool sizes are read when the daemon starts; changing them requires restarting the daemon.
 - `stall_timeout_sec` (default 600): an encode that makes no progress for this long is stopped.
 

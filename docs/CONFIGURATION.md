@@ -11,8 +11,8 @@ Defaults below are the code defaults from `lib/vd/config.py` unless noted. "UI" 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `db` | string | `<project>/vd.db` | SQLite database. Keep it on local disk, not NFS. |
-| `ffmpeg` | string | `ffmpeg` | Path to ffmpeg (must include `libvmaf`). |
-| `ffprobe` | string | `ffprobe` | Path to ffprobe. |
+| `ffmpeg` | string | auto-detected | Path to ffmpeg (must include `libvmaf`). If unset or not executable, `<repo>/tools/ffmpeg`, then `PATH`, then `/opt/homebrew/bin/ffmpeg` are tried. |
+| `ffprobe` | string | auto-detected | Path to ffprobe, found the same way as `ffmpeg`. |
 | `handbrake` | string | `""` | Legacy; HandBrake is not used by the current ffmpeg-based engine. |
 
 ## `[web]`
@@ -28,10 +28,10 @@ Defaults below are the code defaults from `lib/vd/config.py` unless noted. "UI" 
 
 | Key | Type | Default | UI | Description |
 | --- | --- | --- | --- | --- |
-| `roots` | list of strings | `[]` | Media roots | Folders the scanner walks. Each must exist on this Mac; NFS mounts are fine. |
+| `roots` | list of strings | `[]` | Media roots | Folders the scanner walks. Each must exist on this host; NFS mounts are fine. |
 | `ignore_dirs` | list of strings | `[]` | Ignore folders | Folders the scanner prunes. A bare name matches any folder with that name; an entry containing `/` is relative to a root or absolute. Hidden folders are always skipped. |
 | `limit` | integer | `0` | — | Stop after N `bloated`/`shrink` files per root. 0 = no limit. |
-| `interval_hours` | number | `0` | Scan interval (hours) | Stored only. It does not change the scheduled scan, which is set by `StartCalendarInterval` in the scan LaunchDaemon. |
+| `interval_hours` | number | `0` | Scan interval (hours) | Stored only. It does not change the scheduled scan, which is set by `StartCalendarInterval` in the scan LaunchDaemon or `OnCalendar` in `vd-scan.timer`. |
 | `probe_timeout_sec` | number | `30` | — | Kill an `ffprobe` call after this many seconds (NFS hang protection). |
 | `dir_timeout_sec` | number | `60` | — | Kill a directory listing after this many seconds. |
 | `purge_deleted_days` | integer | `30` | Purge deleted after (days) | Days to keep database rows for files that disappeared before the scanner removes them. 0 = never purge automatically. Never deletes media. |
@@ -53,10 +53,12 @@ The scan verdict ladder currently uses built-in reference values (3000 kbps, 2.0
 
 | Key | Type | Default | UI | Description |
 | --- | --- | --- | --- | --- |
-| `default_preset` | string | `vt_h265_10bit` (example config uses `auto`) | Default preset | One of `auto`, `vt_h265_10bit`, `vt_h264`, `x265_10bit`, `x264`. Invalid values fall back to `vt_h265_10bit`. |
+| `default_preset` | string | `vt_h265_10bit` on macOS with VideoToolbox, otherwise `auto` (example config uses `auto`) | Default preset | One of `auto`, `vt_h265_10bit`, `vt_h264`, `nvenc_h265_10bit`, `nvenc_h264`, `x265_10bit`, `x264`. Invalid values fall back to the host default. |
 | `algo_version` | integer ≥ 1 | `1` | (badge) | Algorithm generation used for stamps and output metadata. |
 | `vt_h265_q` | integer | `65` | VT H.265 quality (-q:v) | VideoToolbox HEVC quality, 1–100 in the UI. Higher keeps more detail and usually makes a larger file. |
 | `vt_h264_q` | integer | `65` | VT H.264 quality (-q:v) | VideoToolbox H.264 quality. |
+| `nvenc_hevc_cq` | integer | `24` | NVENC H.265 CQ (-cq) | NVENC HEVC constant quality, 1–51. Lower is higher quality and a larger file. |
+| `nvenc_h264_cq` | integer | `22` | NVENC H.264 CQ (-cq) | NVENC H.264 constant quality, 1–51. |
 | `x265_crf` | integer | `19` | x265 CRF | Lower is higher quality and a larger file. |
 | `x265_preset` | string | `slow` | x265 preset | Speed versus compression. |
 | `x265_tune` | string | `""` | x265 tune | `""`, `grain`, or `animation`. |
@@ -89,7 +91,8 @@ On load, auto-approve thresholds below the corresponding fail floor are raised t
 | `min_free_gb` | integer | `50` | Min free SSD (GB) | Stop starting new encodes if free space on the staging disk falls below this. |
 | `stall_timeout_sec` | integer | `600` | Stall timeout (sec) | Stop an encode that makes no progress for this long. |
 | `max_workers` | integer | `2` | Max concurrent jobs (pipelined) | Job slots, 1–4. Restart the daemon after changing. |
-| `max_vt_encodes` | integer | `1` | Max VideoToolbox encodes | Simultaneous hardware encodes, 1–4. Restart the daemon after changing. |
+| `max_hw_encodes` | integer | `1` | Max hardware encodes | Simultaneous hardware encodes (VideoToolbox, NVENC), 1–4. Restart the daemon after changing. |
+| `max_vt_encodes` | integer | `1` | — | Legacy alias of `max_hw_encodes`; ignored when `max_hw_encodes` is set. |
 | `max_cpu_encodes` | integer | `1` | Max CPU encodes (x265/x264) | Simultaneous software encodes, 1–4. Restart the daemon after changing. |
 | `auto_start_worker` | bool | `true` | — | Obsolete since `vd-encode` became an always-on daemon. Still accepted by the settings API. |
 

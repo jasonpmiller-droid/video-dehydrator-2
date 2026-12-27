@@ -4,7 +4,7 @@ Orientation for AI coding agents reviewing or changing **Video Dehydrator 2**. R
 
 ## What this is
 
-A headless macOS / Apple Silicon video-library optimizer with a local web UI. Python 3 standard library only (plus `ffmpeg`/`ffprobe`). State lives in one SQLite database, `vd.db`. It was inspired by an earlier Windows Video Dehydrator app (see the Credits section of [README.md](README.md)).
+A headless macOS / Apple Silicon and Linux video-library optimizer with a local web UI. Python 3 standard library only (plus `ffmpeg`/`ffprobe`). State lives in one SQLite database, `vd.db`. It was inspired by an earlier Windows Video Dehydrator app (see the Credits section of [README.md](README.md)).
 
 ## Directory layout
 
@@ -25,8 +25,11 @@ A headless macOS / Apple Silicon video-library optimizer with a local web UI. Py
 │   ├── db.py                  # schema, migrations, WAL/retry helpers, stamps, skips, deleted rows
 │   ├── encode.py              # encode engine: pre-analysis, ffmpeg, checks, VMAF, frames, swap, undo, resets
 │   ├── autoqueue.py           # rolling auto-queue gates and per-file eligibility
-│   └── thermal.py             # temperature telemetry for the dashboard
+│   ├── platform.py            # tool discovery and cached ffmpeg capability probe
+│   └── thermal.py             # temperature/power telemetry (macOS smctemp, Linux hwmon/nvidia-smi)
 ├── launchd/                   # sanitized LaunchDaemon templates (*.plist.example)
+├── systemd/                   # sanitized systemd unit templates (*.example)
+├── tools/                     # optional local ffmpeg/ffprobe binaries, not committed
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   ├── ENCODING-AND-QUALITY.md
@@ -49,7 +52,7 @@ A headless macOS / Apple Silicon video-library optimizer with a local web UI. Py
 2. **The queue is a SQLite table.** `jobs` rows with `state = 'queued'` are the queue. Claiming is an atomic `UPDATE ... WHERE id = ? AND state = 'queued'` under an in-process lock, ordered by `COALESCE(priority, 0) DESC, id ASC`.
 3. **Priority.** Manually queued and manually re-queued jobs get `priority = 10`; auto-queued jobs get `priority = 0`. Manual picks therefore run first.
 4. **Single daemon.** `encode.lock` (`fcntl.flock`) guarantees one `vd-encode` at a time. `scan.lock` does the same for `vd-scan`.
-5. **Configuration.** `config.toml` is the single source of truth. The daemon hot-reloads it when its mtime changes, except worker-pool sizes (`max_workers`, `max_vt_encodes`, `max_cpu_encodes`), which are fixed when the daemon starts. A failed reload keeps the previous settings.
+5. **Configuration.** `config.toml` is the single source of truth. The daemon hot-reloads it when its mtime changes, except worker-pool sizes (`max_workers`, `max_hw_encodes`, `max_cpu_encodes`), which are fixed when the daemon starts. A failed reload keeps the previous settings.
 
 ## Safety invariants
 
@@ -87,7 +90,7 @@ Notes:
 ## Things that are easy to get wrong
 
 - `[budget] target_kbps`, `budget_gibph`, and `budget_hevc_gibph` are saved and used by the `/api/budget` display table, but the scan verdict ladder in `core.py` uses the module constants (3000 kbps, 2.0 GiB/h, 3.0 GiB/h). Only `picks` changes scan verdicts.
-- `scan.interval_hours` is stored but does not change the scheduled scan; the schedule is the `StartCalendarInterval` in the scan LaunchDaemon.
+- `scan.interval_hours` is stored but does not change the scheduled scan; the schedule is the `StartCalendarInterval` in the scan LaunchDaemon or `OnCalendar` in `vd-scan.timer`.
 - `auto_queue.min_gb` is still parsed (default 0) but is not applied as a filter. Auto-queue filters on potential savings **percent** only.
 - `encode.auto_start_worker` is still accepted by the settings API, but the always-on daemon made it obsolete; nothing reads it to start a worker.
 - Legacy keys `encode.codec`, `encode.engine`, `encode.parallel`, and `encode.keep_originals` are not read by the current code.

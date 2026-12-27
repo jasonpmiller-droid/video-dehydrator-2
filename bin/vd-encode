@@ -110,16 +110,16 @@ def main() -> int:
         vdenc.reconcile_dead_worker(conn, db_path, ignore_lock=True)
 
         max_workers = enc_cfg["max_workers"]
-        max_vt = enc_cfg["max_vt_encodes"]
+        max_hw = enc_cfg["max_hw_encodes"]
         max_cpu = enc_cfg["max_cpu_encodes"]
-        vt_sem = threading.Semaphore(max_vt)
+        hw_sem = threading.Semaphore(max_hw)
         cpu_sem = threading.Semaphore(max_cpu)
 
         vddb.set_encode_status(
             conn, pid=os.getpid(), state="starting", job_id=None, current_path=None,
             stage="starting", progress_pct=0.0, fps=None, speed=None, eta_sec=None,
             power_watts=vdenc.read_power_watts(), started_at=time.time(),
-            message=f"Worker started ({max_workers} slot(s), {max_vt} VT, {max_cpu} CPU)",
+            message=f"Worker started ({max_workers} slot(s), {max_hw} HW, {max_cpu} CPU)",
         )
         conn.commit()
 
@@ -151,7 +151,7 @@ def main() -> int:
                     print(f"vd-encode: starting job {jid}", flush=True)
                     try:
                         final_state = vdenc.process_job(
-                            conn, cfg, jid, stop_event, vt_sem=vt_sem, cpu_sem=cpu_sem
+                            conn, cfg, jid, stop_event, hw_sem=hw_sem, cpu_sem=cpu_sem
                         )
                         print(f"vd-encode: job {jid} -> {final_state}", flush=True)
                     except Exception as exc:
@@ -185,7 +185,7 @@ def main() -> int:
             # on change, and keeps the queue topped up from the files table.
             print(
                 f"vd-encode: starting pipelined pool (max_workers={max_workers}, "
-                f"max_vt_encodes={max_vt}, max_cpu_encodes={max_cpu})"
+                f"max_hw_encodes={max_hw}, max_cpu_encodes={max_cpu})"
                 + (" as always-on sustain daemon" if args.daemon else ""),
                 flush=True,
             )
@@ -331,7 +331,7 @@ def main() -> int:
                         print(f"vd-encode[slot {slot_idx + 1}]: starting job {jid}", flush=True)
                         try:
                             final_state = vdenc.process_job(
-                                wconn, jcfg, jid, job_stop, vt_sem=vt_sem, cpu_sem=cpu_sem
+                                wconn, jcfg, jid, job_stop, hw_sem=hw_sem, cpu_sem=cpu_sem
                             )
                             print(f"vd-encode[slot {slot_idx + 1}]: job {jid} -> {final_state}", flush=True)
                         except Exception as exc:

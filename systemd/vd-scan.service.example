@@ -1,0 +1,20 @@
+# Video Dehydrator 2 systemd unit template.
+# Replace <USER> and /home/<USER>/vd with your user and checkout path.
+# For a per-user unit (~/.config/systemd/user/), delete the User= line and
+# change WantedBy=multi-user.target to WantedBy=default.target.
+# scripts/install.sh renders these for you.
+[Unit]
+Description=Video Dehydrator 2 library scan
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=<USER>
+WorkingDirectory=/home/<USER>/vd
+Environment=PATH=/home/<USER>/vd/tools:/home/<USER>/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -u /home/<USER>/vd/bin/vd-scan --config /home/<USER>/vd/config.toml
+StandardOutput=append:/home/<USER>/vd/scan.log
+StandardError=append:/home/<USER>/vd/scan.err
+Nice=10
