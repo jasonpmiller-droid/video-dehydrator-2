@@ -144,6 +144,7 @@ HTML = r"""<!DOCTYPE html>
   .badge.audio-warn.clickable { cursor:pointer; } .badge.audio-warn.clickable:hover { background:rgba(210,153,34,.28); }
   .badge.audio-plan { background:rgba(88,166,255,.14); color:var(--accent); border:1px solid rgba(88,166,255,.32); margin-left:4px; vertical-align:middle; font-weight:500; }
   .badge.ro-dir { background:rgba(248,81,73,.16); color:var(--red); border:1px solid rgba(248,81,73,.42); margin-left:4px; vertical-align:middle; }
+  .badge.review-why { background:rgba(210,153,34,.16); color:var(--yellow); border:1px solid rgba(210,153,34,.5); margin-left:4px; vertical-align:middle; }
   .am-savings { background:#111720; border:1px solid var(--border); border-radius:8px; padding:10px 12px; margin-top:12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; font-size:13px; }
   .am-savings.err { border-color:rgba(248,81,73,.55); background:rgba(248,81,73,.09); color:var(--red); }
   .am-sub-list { display:grid; grid-template-columns:repeat(auto-fill, minmax(230px, 1fr)); gap:6px; margin-top:6px; max-height:170px; overflow:auto; padding:8px; background:#0f141b; border:1px solid var(--border); border-radius:8px; }
@@ -156,7 +157,7 @@ HTML = r"""<!DOCTYPE html>
   .note { background:rgba(210,153,34,.08); border:1px solid rgba(210,153,34,.4); border-radius:8px;
           padding:8px 12px; margin-bottom:10px; }
   #toast { position:fixed; right:18px; bottom:18px; background:#21262d; border:1px solid var(--border);
-           border-radius:8px; padding:10px 14px; display:none; max-width:480px; z-index:10; }
+           border-radius:8px; padding:10px 14px; display:none; max-width:480px; z-index:1400; }
   #toast.err { border-color:var(--red); }
   .settings label { display:block; margin:10px 0 4px; color:var(--muted); font-size:12px; text-transform:uppercase; }
   .settings label[title], .settings button[title], .maint-grid button[title] {
@@ -287,6 +288,10 @@ HTML = r"""<!DOCTYPE html>
   .settings h3 { font-size:13px; color:var(--accent); margin:18px 0 8px; text-transform:uppercase; letter-spacing:.5px; border-top:1px solid var(--border); padding-top:14px; }
   #files th:last-child, #files td:last-child { position: sticky; right: 0; background: var(--panel, #161b22); box-shadow: -6px 0 10px rgba(0,0,0,0.28); }
   #confirm-modal { z-index: 1200; }
+  .fm-approve-status { font-size:13px; font-weight:600; padding:4px 10px; border-radius:6px; }
+  .fm-approve-status.ok { color:var(--green); background:rgba(63,185,80,.16); border:1px solid rgba(63,185,80,.5); }
+  .fm-approve-status.err { color:var(--red); background:rgba(248,81,73,.12); border:1px solid rgba(248,81,73,.5); }
+  .fm-approve-status.busy { color:var(--yellow); }
   #confirm-modal .modal { max-width: 560px; }
   #confirm-title { font-size: 16px; }
   #confirm-body { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -491,6 +496,7 @@ HTML = r"""<!DOCTYPE html>
     <div style="display:flex;align-items:center;gap:10px;margin-top:12px" id="fm-footer-actions">
       <span class="muted" id="fm-size-info"></span>
       <span class="spacer"></span>
+      <span class="fm-approve-status" id="fm-approve-status" role="status" aria-live="polite" hidden></span>
       <button class="btn green" id="fm-approve">Approve &amp; Swap</button>
       <button class="btn danger" id="fm-reject">Reject</button>
     </div>
@@ -1182,6 +1188,79 @@ function vmafChip(label, val, minReq){
   return '<span class="chip '+cls+'">'+label+' '+Number(val).toFixed(2)+'</span>';
 }
 
+// Auto-approve thresholds from /api/jobs (review_thresholds); defaults match config.py.
+ENC.reviewThresholds = null;
+function reviewThresholds(){
+  const t = ENC.reviewThresholds || {};
+  const num = (v, d) => (v == null || isNaN(Number(v))) ? d : Number(v);
+  return {
+    autoMean: num(t.vmaf_auto_mean, 96),
+    autoP5: num(t.vmaf_auto_p5, 93),
+    minMean: num(t.vmaf_min_mean, 93),
+    minP5: num(t.vmaf_min_p5, 89),
+    autoEnabled: t.auto_approve_enabled !== false,
+  };
+}
+function fmtThr(n){ const x = Number(n); return Number.isInteger(x) ? String(x) : String(Math.round(x * 100) / 100); }
+
+// Awaiting Review only: green only when the metric meets the Auto-Approve floor,
+// amber when it is in the manual-review band, red when it is below the fail floor.
+function reviewVmafChip(label, val, autoThr, minThr){
+  if (val == null) return "";
+  const v = Number(val);
+  const cls = v >= autoThr ? "vmaf-hi" : (v < minThr ? "vmaf-lo" : "vmaf-mid");
+  const tip = label + " " + v.toFixed(2) + " — Auto-Approve needs ≥ " + fmtThr(autoThr)
+    + (v < minThr ? " (below fail floor " + fmtThr(minThr) + ")" : (v < autoThr ? " (manual-review band)" : ""));
+  return '<span class="chip '+cls+'" title="'+esc(tip)+'">'+label+' '+v.toFixed(2)+'</span>';
+}
+
+const REVIEW_STRUCT_CHECKS = [
+  ["duration", "Duration"], ["frames", "Frames"], ["resolution", "Resolution"], ["audio", "Audio"],
+  ["subtitles", "Subtitles"], ["chapters", "Chapters"], ["color", "Color"],
+  ["decode", "Decode"], ["savings", "Savings"],
+];
+
+// Why an Awaiting Review job was not auto-approved, as a yellow/amber badge.
+function reviewReasonBadge(j){
+  const th = reviewThresholds();
+  const checks = j.checks || {};
+  const vm = checks.vmaf || {};
+  const mean = j.vmaf_mean != null ? Number(j.vmaf_mean) : (vm.mean != null ? Number(vm.mean) : null);
+  const p5 = j.vmaf_p5 != null ? Number(j.vmaf_p5) : (vm.p5 != null ? Number(vm.p5) : null);
+  const note = String(j.note || "");
+  const bandReason = String(vm.band_reason || "");
+  const skipReason = String(j.auto_approve_skipped_reason || vm.auto_approve_skipped_reason || "");
+  const blob = (note + " " + bandReason + " " + skipReason).toLowerCase();
+  const reasons = [];
+
+  const failed = REVIEW_STRUCT_CHECKS.filter(([k]) => checks[k] && checks[k].ok === false).map(([, lbl]) => lbl);
+  if (failed.length) reasons.push("failed check: " + failed.join(", "));
+  if (vm.error) reasons.push("VMAF error");
+
+  const missed = [];
+  if (mean != null && !isNaN(mean) && mean < th.autoMean) missed.push("Mean < " + fmtThr(th.autoMean));
+  if (p5 != null && !isNaN(p5) && p5 < th.autoP5) missed.push("P5 < " + fmtThr(th.autoP5));
+  if (missed.length) {
+    reasons.push(missed.join(", "));
+  } else if ((mean == null || p5 == null) && !vm.error) {
+    reasons.push("VMAF unavailable");
+  }
+
+  const skipped = /auto-approve skipped/.test(blob) || vm.band === "auto_approve";
+  const readOnly = j.dir_writable === 0 || /read-only|readonly|not writable/.test(blob);
+  if (!missed.length && readOnly) reasons.push("read-only folder");
+  else if (skipped && !missed.length) {
+    const m = /auto-approve skipped \(([^)]*)\)/i.exec(note || skipReason || bandReason);
+    reasons.push("auto-swap blocked" + (m && m[1] ? " (" + m[1] + ")" : ""));
+  }
+
+  if (!missed.length && (!th.autoEnabled || /auto-approve disabled/.test(blob))) reasons.push("auto-approve off");
+
+  if (!reasons.length) reasons.push("manual review");
+  const tip = note || bandReason || skipReason || "Not auto-approved";
+  return '<span class="badge review-why" title="'+esc(tip)+'">Review: '+esc(reasons.join(" · "))+'</span>';
+}
+
 function checkChips(checks){
   if (!checks) return '<span class="muted">—</span>';
   const items = [
@@ -1401,6 +1480,7 @@ ENC.jobsById = {};
 async function loadEncodeJobs(){
   const d = await api("/api/jobs");
   const rows = d.rows || [];
+  if (d.review_thresholds) ENC.reviewThresholds = d.review_thresholds;
   ENC.jobsById = {};
   for (const r of rows) ENC.jobsById[r.id] = r;
   const review = rows.filter(j => j.state === "awaiting_review");
@@ -1436,10 +1516,10 @@ async function loadEncodeJobs(){
     return '<tr>'
       + '<td><input type="checkbox" class="rev-chk" data-id="'+j.id+'"'+checked+'></td>'
       + '<td><div class="mono name" title="'+esc(j.path)+'">'+esc(j.name)+'</div>'
-      + '<div style="margin-top:3px"><span class="chip">'+esc(j.preset || "default")+'</span>'+audioWarnBadge(j.audio_warn)+audioPlanBadge(j.audio_plan_summary)+roDirBadge(j.dir_writable, j.dir_perm_info)+(j.speed ? ' <span class="muted">'+Number(j.speed).toFixed(2)+'x</span>' : '')+'</div>'+cmdHtml+'</td>'
+      + '<div style="margin-top:3px"><span class="chip">'+esc(j.preset || "default")+'</span>'+audioWarnBadge(j.audio_warn)+audioPlanBadge(j.audio_plan_summary)+roDirBadge(j.dir_writable, j.dir_perm_info)+reviewReasonBadge(j)+(j.speed ? ' <span class="muted">'+Number(j.speed).toFixed(2)+'x</span>' : '')+'</div>'+cmdHtml+'</td>'
       + '<td class="num nowrap"><div>'+fmtBytes(j.orig_bytes)+' → <strong>'+fmtBytes(j.new_bytes)+'</strong></div>'
       + '<div class="green">−'+fmtBytes(j.save_bytes)+' ('+(j.save_pct!=null?Number(j.save_pct).toFixed(1):"—")+'%)</div></td>'
-      + '<td>'+vmafChip("Mean", j.vmaf_mean, 94)+vmafChip("p5", j.vmaf_p5, 88)+vmafChip("Min", j.vmaf_min, 85)
+      + (function(){ const th = reviewThresholds(); return '<td>'+reviewVmafChip("Mean", j.vmaf_mean, th.autoMean, th.minMean)+reviewVmafChip("p5", j.vmaf_p5, th.autoP5, th.minP5)+vmafChip("Min", j.vmaf_min, 85); })()
       + (j.worst_ts!=null ? '<div class="muted" style="font-size:11px;margin-top:2px">worst @ '+fmtDur(j.worst_ts)+'</div>' : '')+'</td>'
       + '<td>'+checkChips(j.checks)+renderPreAnalysis(j.checks)+renderCheckDetails(j.checks)+'</td>'
       + '<td class="nowrap">'
@@ -1526,6 +1606,7 @@ function openFrameModal(jobId){
   $("fm-play-clip").disabled = !(j.preview_available || (j.staged_path && j.state === "awaiting_review"));
   $("fm-play-clip").textContent = "▶ Play 10s Side-by-Side Video Clip";
   $("fm-footer-actions").hidden = (j.state !== "awaiting_review");
+  resetModalApproveStatus();
 
   const slots = j.frame_slots || {};
   const labels = { worst: "Worst VMAF", p25: "25%", p50: "50%", p75: "75%" };
@@ -1579,16 +1660,45 @@ $("fm-copy-orig").onclick = () => {
 $("fm-copy-staged").onclick = () => {
   navigator.clipboard.writeText($("fm-staged-path").textContent).then(() => toast("Copied staged path"));
 };
+function setModalApproveStatus(kind, text){
+  const st = $("fm-approve-status");
+  if (!st) return;
+  st.className = "fm-approve-status" + (kind ? " " + kind : "");
+  st.textContent = text || "";
+  st.hidden = !text;
+}
+function resetModalApproveStatus(){
+  setModalApproveStatus("", "");
+  const btn = $("fm-approve");
+  if (btn) { btn.disabled = false; btn.textContent = "Approve & Swap"; }
+  const rej = $("fm-reject");
+  if (rej) rej.disabled = false;
+}
 $("fm-approve").onclick = async () => {
   const j = ENC.modalJob;
-  if (!j) return;
+  const btn = $("fm-approve");
+  if (!j || btn.disabled) return;
+  const rej = $("fm-reject");
+  btn.disabled = true;
+  btn.textContent = "Swapping\u2026";
+  if (rej) rej.disabled = true;
+  setModalApproveStatus("busy", "Swapping\u2026");
   try {
     const r = await api("/api/jobs/" + j.id + "/approve", {});
+    setModalApproveStatus("ok", "Approved & swapped \u2713");
+    btn.textContent = "Approved & swapped \u2713";
     toast(r.message || "Swapped job #" + j.id);
+    await new Promise(res => setTimeout(res, 900));
     $("frame-modal").hidden = true;
     $("fm-video").pause();
+    resetModalApproveStatus();
     await loadEncoding(); await refreshStatus(true);
-  } catch (e) { toast(e.message, true); }
+  } catch (e) {
+    setModalApproveStatus("err", "Approve failed: " + (e.message || "unknown error"));
+    btn.disabled = false;
+    btn.textContent = "Approve & Swap";
+    if (rej) rej.disabled = false;
+  }
 };
 $("fm-reject").onclick = async () => {
   const j = ENC.modalJob;
@@ -3112,6 +3222,13 @@ class Handler(BaseHTTPRequestHandler):
             c2.close()
         return {
             "rows": rows,
+            "review_thresholds": {
+                "vmaf_auto_mean": float(enc_cfg.get("vmaf_auto_mean", 96.0)),
+                "vmaf_auto_p5": float(enc_cfg.get("vmaf_auto_p5", 93.0)),
+                "vmaf_min_mean": float(enc_cfg.get("vmaf_min_mean", 93.0)),
+                "vmaf_min_p5": float(enc_cfg.get("vmaf_min_p5", 89.0)),
+                "auto_approve_enabled": bool(enc_cfg.get("auto_approve_enabled", True)),
+            },
             "encoder_active": vdenc.encode_lock_held(lock_path),
             "reclaimable_originals_count": reclaim["reclaimable_originals_count"],
             "reclaimable_originals_bytes": reclaim["reclaimable_originals_bytes"],
