@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""vd-scan — walk media roots, probe videos, apply the decision ladder, upsert.
+
+Read-only with respect to media files. Safe to run alongside the encoder.
+
+Hardening (phase 1):
+  * skips hidden files/dirs (._* AppleDouble, .DS_Store, .vd-originals, ...)
+  * prunes ignore_dirs from config.toml (names or paths)
+  * caches audio-only / no-picture files as decision 'novideo'
+  * ffprobe calls have a hard timeout
+  * each directory listing runs in a helper subprocess with a timeout, so an
+    NFS stall is killed and skipped instead of hanging the scan for hours
+  * single-instance lock (scan.lock) + live progress in the scan_status table
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+VD_HOME = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(VD_HOME / "lib"))
+
+from vd.core import (  # noqa: E402
+    VIDEO_EXTENSIONS, SKIP_DIRS, is_video_filename, probe_file,
+    bloat_decision, Decision, NoVideoPicture, check_dir_writable,
+)
+from vd import db  # noqa: E402
+from vd.config import load_config, parse_picks, purge_deleted_days, encode_config  # noqa: E402
+
+COMMIT_EVERY = 25  # flush buffered rows to the DB every N files
+
+# Helper run in a subprocess: list one directory with type + stat info.
+_LIST_HELPER = r'''
+import json, os, sys
+out = []
+with os.scandir(sys.argv[1]) as it:
+    for e in it:
+        item = {"name": e.name}
+        try:
+            item["dir"] = e.is_dir(follow_symlinks=False)
+            item["file"] = e.is_file(follow_symlinks=False)
+            if item["file"]:
+                st = e.stat(follow_symlinks=False)
+                item["mtime"] = st.st_mtime
+                item["size"] = st.st_size
+        except OSError as ex:
+            item["error"] = str(ex)
+        out.append(item)
+json.dump(out, sys.stdout)
+'''
+
+
+class DirTimeout(Exception):
+    pass
+
+
+def list_dir(path: str, timeout: float) -> list[dict]:
+    """List a directory in a killable subprocess. Raises DirTimeout/OSError."""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _LIST_HELPER, path],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass  # stuck in uninterruptible NFS I/O; leave it, move on
+        raise DirTimeout(f"directory listing timed out after {timeout:g}s: {path}")
+    if proc.returncode != 0:
+        raise OSError((err or "").strip()[-300:] or f"listing failed: {path}")
+    return json.loads(out or "[]")
+
+
+def stat_path(path: str, timeout: float):
+    """stat() through a subprocess so a stalled NFS mount cannot hang us."""
+    try:
+        run = subprocess.run(
+            [sys.executable, "-c",
+             "import os,sys,json; s=os.stat(sys.argv[1]); "
+             "print(json.dumps([os.path.isdir(sys.argv[1]), s.st_mtime, s.st_size]))",
+             path],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise DirTimeout(f"stat timed out after {timeout:g}s: {path}")
+    if run.returncode != 0:
+        raise OSError(run.stderr.strip()[-300:])
+    return json.loads(run.stdout)
+
+
+def _norm(p: str) -> str:
+    return os.path.normpath(p).rstrip("/") or "/"
+
+
+class IgnoreRules:
+    """ignore_dirs entries: bare names match any directory with that name;
+    entries containing '/' match that absolute path or path relative to a root."""
+
+    def __init__(self, names):
+        self.names = set(SKIP_DIRS)
+        self.paths: list[str] = []
+        for n in names or []:
+            n = str(n).strip()
+            if not n:
+                continue
+            if "/" in n:
+                self.paths.append(n)
+            else:
+                self.names.add(n)
+
+    def skip_dir(self, dirpath: str, name: str, root: str) -> bool:
+        if name.startswith(".") or name in self.names:
+            return True
+        full = _norm(os.path.join(dirpath, name))
+        for p in self.paths:
+            if p.startswith("/"):
+                if full == _norm(p):
+                    return True
+            else:
+                rel = os.path.relpath(full, root)
+                if _norm(rel) == _norm(p):
+                    return True
+        return False
+
+
+def check_utf8(s: str) -> tuple[bool, str]:
+    """Verify a path/string is valid UTF-8. If it contains surrogateescape bytes,
+    return (False, safe_latin1_preview) so SQLite/JSON/stdout never crash."""
+    try:
+        s.encode("utf-8")
+        return True, s
+    except UnicodeEncodeError:
+        try:
+            raw = os.fsencode(s)
+        except Exception:
+            raw = s.encode("utf-8", errors="surrogateescape")
+        return False, raw.decode("latin-1", errors="replace")
+
+
+def note_error(counts: dict, msg: str) -> None:
+    _, safe = check_utf8(str(msg))
+    counts["last_error"] = safe.strip()[-500:]
+
+
+def walk_videos(root: str, rules: IgnoreRules, dir_timeout: float, counts: dict,
+                on_dir=None, seen_paths: set | None = None):
+    """Yield (path, mtime, size) for video files under root."""
+    stack = [root]
+    while stack:
+        d = stack.pop()
+        d_ok, d_safe = check_utf8(d)
+        if not d_ok:
+            counts["errors"] += 1
+            counts["dir_errors"] += 1
+            msg = f"non-UTF-8 directory path (latin-1 preview): {d_safe}"
+            print(f"  non_utf8_path: {d_safe}", file=sys.stderr, flush=True)
+            note_error(counts, msg)
+            db_event(counts, "non_utf8_path", d_safe, msg)
+            continue
+        if on_dir:
+            on_dir(d)
+        try:
+            entries = list_dir(d, dir_timeout)
+        except DirTimeout as e:
+            counts["errors"] += 1
+            counts["dir_timeouts"] += 1
+            print(f"  dir timeout: {e}", file=sys.stderr, flush=True)
+            note_error(counts, f"dir timeout: {e}")
+            db_event(counts, "dir_timeout", d, str(e))
+            continue
+        except (OSError, ValueError) as e:
+            counts["errors"] += 1
+            counts["dir_errors"] += 1
+            print(f"  dir error: {d}: {e}", file=sys.stderr, flush=True)
+            note_error(counts, f"dir error: {d}: {e}")
+            db_event(counts, "dir_error", d, str(e))
+            continue
+        subdirs = []
+        for e in sorted(entries, key=lambda x: x["name"]):
+            name = e["name"]
+            if name.startswith("."):
+                continue  # hidden: ._* AppleDouble, .DS_Store, .vd-originals
+            full = os.path.join(d, name)
+            ok_utf8, safe_full = check_utf8(full)
+            if not ok_utf8:
+                counts["errors"] += 1
+                if e.get("dir"):
+                    counts["dir_errors"] += 1
+                msg = f"non-UTF-8 filename bytes (latin-1 preview): {safe_full}"
+                print(f"  non_utf8_path: {safe_full}", file=sys.stderr, flush=True)
+                note_error(counts, msg)
+                db_event(counts, "non_utf8_path", safe_full, msg)
+                continue
+            if e.get("dir"):
+                if rules.skip_dir(d, name, root):
+                    counts["pruned_dirs"] += 1
+                    continue
+                subdirs.append(full)
+            elif "error" in e and "file" not in e and "dir" not in e:
+                # Could not tell what this entry is; treat as a directory error
+                # so missing-file detection stays disabled for this root.
+                counts["errors"] += 1
+                counts["dir_errors"] += 1
+                err_txt = str(e.get("error", ""))
+                note_error(counts, f"entry error: {full}: {err_txt}")
+                db_event(counts, "entry_error", full, err_txt)
+            elif e.get("file") and is_video_filename(name):
+                if seen_paths is not None:
+                    seen_paths.add(full)
+                if "mtime" not in e:
+                    counts["errors"] += 1
+                    err_txt = str(e.get("error", ""))
+                    note_error(counts, f"stat error: {full}: {err_txt}")
+                    db_event(counts, "stat_error", full, err_txt)
+                    continue
+                yield full, e["mtime"], e["size"]
+        # depth-first, alphabetical
+        stack.extend(reversed(subdirs))
+
+
+_EVENTS: list[tuple[str, str, str]] = []
+
+
+def db_event(counts, kind, path, detail):
+    _EVENTS.append((kind, path, detail))
+
+
+def scan_root(conn, root: str, ffprobe: str, picks: dict[str, str], limit: int,
+              rules: IgnoreRules, probe_timeout: float, dir_timeout: float,
+              status_cb=None, algo_version: int = 1,
+              dir_write_cache: dict[str, tuple[bool, str]] | None = None):
+    state = {"seen": 0, "hits": 0, "shrink": 0, "lean": 0, "dv": 0,
+             "nodur": 0, "within": 0, "errors": 0, "ignored": 0,
+             "novideo": 0, "cached": 0, "dir_timeouts": 0, "pruned_dirs": 0,
+             "dir_errors": 0, "limited": False, "last_error": None}
+    seen_paths: set = set()
+    state["seen_paths"] = seen_paths
+    if dir_write_cache is None:
+        dir_write_cache = {}
+    pending_ops: list[tuple] = []
+    skip_files, skip_dirs = db.load_skips(conn)
+    current_dir = {"d": root}
+
+    def _dir_writability(dir_path: str) -> tuple[int, str]:
+        if dir_path not in dir_write_cache:
+            dir_write_cache[dir_path] = check_dir_writable(dir_path)
+        ok, info = dir_write_cache[dir_path]
+        return (1 if ok else 0), info
+
+    def _flush_batch(force_status_path: str | None = None) -> None:
+        if pending_ops:
+            batch = list(pending_ops)
+            pending_ops.clear()
+
+            def _apply():
+                for op in batch:
+                    kind = op[0]
+                    if kind == "clear_deleted":
+                        db.clear_deleted(conn, op[1])
+                    elif kind == "dir_perm":
+                        db.set_dir_writability(conn, op[1], op[2], op[3])
+                    elif kind == "novideo":
+                        _, p, r, sz, mt, rsn, dw, dinfo = op
+                        db.upsert_novideo(conn, p, r, sz, mt, rsn, dir_writable=dw, dir_perm_info=dinfo)
+                    elif kind == "file_dec":
+                        _, p, r, pr, mt, dc, st_info, dw, dinfo = op
+                        if st_info is not None:
+                            db.record_stamp(
+                                conn, p, pr.size_bytes, mt,
+                                algo_version=st_info["algo_version"],
+                                verdict="encoded",
+                                chosen_preset=st_info["chosen_preset"],
+                                detail={"source": "mkv_tag"},
+                            )
+                        db.upsert_file(conn, pr, r, mt, dir_writable=dw, dir_perm_info=dinfo)
+                        db.upsert_decision(conn, p, dc)
+
+            db.run_write(conn, _apply)
+        if force_status_path is not None and status_cb:
+            status_cb(root, force_status_path, state, force=True)
+
+    def on_dir(d):
+        current_dir["d"] = d
+        if status_cb:
+            status_cb(root, d, state)
+
+    for path_str, mtime, size in walk_videos(root, rules, dir_timeout, state, on_dir, seen_paths):
+        if state["limited"]:
+            break
+        state["seen"] += 1
+        name = os.path.basename(path_str)
+        dw, dinfo = _dir_writability(os.path.dirname(path_str))
+
+        # Check the cache first (read-only): a deleted row is never treated as cached.
+        cached = db.get_cached_decision(conn, path_str, mtime, size)
+        was_deleted = db.is_deleted(conn, path_str)
+        if was_deleted:
+            pending_ops.append(("clear_deleted", path_str))
+        if cached is not None and not was_deleted:
+            state["cached"] += 1
+            if cached["decision"] == "bloated":
+                state["hits"] += 1
+            elif cached["decision"] == "shrink":
+                state["shrink"] += 1
+            elif cached["decision"] == "novideo":
+                state["novideo"] += 1
+            if cached["dir_writable"] != dw or (cached["dir_perm_info"] or "") != dinfo:
+                pending_ops.append(("dir_perm", path_str, dw, dinfo))
+                if len(pending_ops) >= COMMIT_EVERY:
+                    _flush_batch(path_str)
+            continue
+
+        try:
+            probe = probe_file(ffprobe, path_str, timeout=probe_timeout)
+        except NoVideoPicture as e:
+            pending_ops.append(("novideo", path_str, root, size, mtime, str(e), dw, dinfo))
+            state["novideo"] += 1
+            print(f"  [{state['seen']}] novideo   {name}", flush=True)
+            if len(pending_ops) >= COMMIT_EVERY:
+                _flush_batch(path_str)
+            continue
+        except RuntimeError as e:
+            state["errors"] += 1
+            print(f"  probe error: {e}", file=sys.stderr, flush=True)
+            note_error(state, f"probe error: {e}")
+            db_event(state, "probe_error", path_str, str(e))
+            continue
+        except Exception as e:
+            state["errors"] += 1
+            print(f"  unexpected error on {name}: {e}", file=sys.stderr, flush=True)
+            note_error(state, f"unexpected error on {name}: {e}")
+            db_event(state, "unexpected_error", path_str, f"{type(e).__name__}: {e}")
+            continue
+
+        dec = bloat_decision(probe, picks)
+        stamp_info = None
+        if probe.vd_algo_version is not None and probe.vd_algo_version >= algo_version:
+            stamp_info = {
+                "algo_version": probe.vd_algo_version,
+                "chosen_preset": probe.vd_preset or None,
+            }
+            dec = Decision(
+                decision="within",
+                reason=f"Already processed by vd algo v{probe.vd_algo_version}",
+                scale=dec.scale,
+                target_kbps=dec.target_kbps,
+                budget_gibph=dec.budget_gibph,
+                actual_gibph=dec.actual_gibph,
+                over_ratio=dec.over_ratio,
+                est_bytes=dec.est_bytes,
+            )
+        pending_ops.append(("file_dec", path_str, root, probe, mtime, dec, stamp_info, dw, dinfo))
+
+        if dec.decision in ("bloated", "shrink"):
+            if (db.path_is_skipped(path_str, skip_files, skip_dirs)
+                    or db.is_remembered_skip(conn, path_str, probe.size_bytes, dec.target_kbps or 0)):
+                state["ignored"] += 1
+            elif dec.decision == "shrink":
+                state["shrink"] += 1
+            else:
+                state["hits"] += 1
+            if limit > 0 and (state["hits"] + state["shrink"]) >= limit:
+                state["limited"] = True
+        elif dec.decision == "dv":
+            state["dv"] += 1
+        elif dec.decision in ("nodur", "nopicture"):
+            state["nodur"] += 1
+        elif dec.decision == "within":
+            state["within"] += 1
+        else:
+            state["lean"] += 1
+
+        print(f"  [{state['seen']}] {dec.decision:9s} {name}", flush=True)
+
+        if len(pending_ops) >= COMMIT_EVERY:
+            _flush_batch(path_str)
+
+    _flush_batch()
+    return state
+
+
+def acquire_lock(lock_path: Path):
+    fh = open(lock_path, "a+")
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    return fh
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Scan media roots for bloated videos.")
+    ap.add_argument("--db", default=None, help="Path to vd.db (local disk, not NFS)")
+    ap.add_argument("--roots", nargs="+", default=None,
+                    help="Media root directories to scan (default: config.toml)")
+    ap.add_argument("--ffprobe", default=None, help="Path to ffprobe")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="Stop after N bloated/shrink files (0 = no limit)")
+    ap.add_argument("--picks", default="",
+                    help="Budget picks, e.g. '2160=recommended;1080=half'")
+    ap.add_argument("--config", default=str(VD_HOME / "config.toml"))
+    ap.add_argument("--probe-timeout", type=float, default=None,
+                    help="Seconds before an ffprobe call is killed (default 30)")
+    ap.add_argument("--dir-timeout", type=float, default=None,
+                    help="Seconds before a directory listing is killed (default 60)")
+    args = ap.parse_args()
+
+    cfg = {}
+    try:
+        cfg = load_config(args.config)
+    except (OSError, ValueError) as e:
+        print(f"warning: could not read {args.config}: {e}", file=sys.stderr)
+
+    scan_cfg = cfg.get("scan", {})
+    db_path = args.db or cfg.get("paths", {}).get("db") or str(VD_HOME / "vd.db")
+    roots = args.roots or scan_cfg.get("roots") or []
+    ffprobe = args.ffprobe or cfg.get("paths", {}).get("ffprobe") or "ffprobe"
+    limit = args.limit if args.limit is not None else int(scan_cfg.get("limit", 0) or 0)
+    probe_timeout = args.probe_timeout or float(scan_cfg.get("probe_timeout_sec", 30) or 30)
+    dir_timeout = args.dir_timeout or float(scan_cfg.get("dir_timeout_sec", 60) or 60)
+    picks = parse_picks(args.picks or cfg.get("budget", {}).get("picks", ""))
+    rules = IgnoreRules(scan_cfg.get("ignore_dirs", []))
+
+    if not roots:
+        print("no roots configured", file=sys.stderr)
+        return 2
+
+    lock = acquire_lock(Path(db_path).parent / "scan.lock")
+    if lock is None:
+        print("another vd-scan is already running; exiting", file=sys.stderr)
+        return 3
+
+    conn = db.connect(db_path)
+    started = time.time()
+    _EVENTS.clear()
+    def _start_run():
+        rid = db.start_scan_run(conn, list(roots))
+        db.set_scan_status(conn, commit=False, pid=os.getpid(), state="running", started_at=started,
+                           finished_at=None, current_root=None, current_path=None,
+                           seen=0, hits=0, shrink=0, errors=0, novideo=0,
+                           message=f"scan run {rid} started")
+        return rid
+
+    run_id = db.run_write(conn, _start_run)
+
+    totals = {"seen": 0, "hits": 0, "shrink": 0, "lean": 0, "dv": 0,
+              "nodur": 0, "within": 0, "errors": 0, "ignored": 0,
+              "novideo": 0, "cached": 0, "dir_timeouts": 0, "pruned_dirs": 0,
+              "dir_errors": 0, "deleted_marked": 0, "limited": False,
+              "last_error": None}
+    purge_days = purge_deleted_days(cfg)
+    clean_roots = 0
+    dir_write_cache: dict[str, tuple[bool, str]] = {}
+    last_status_ts = {"t": 0.0}
+
+    def status_cb(root, path, state, force: bool = False):
+        now = time.time()
+        if not force and (now - last_status_ts["t"]) < 1.0:
+            return
+        last_status_ts["t"] = now
+        db.set_scan_status(
+            conn, commit=True, current_root=root, current_path=path,
+            seen=totals["seen"] + state["seen"],
+            hits=totals["hits"] + state["hits"],
+            shrink=totals["shrink"] + state["shrink"],
+            errors=totals["errors"] + state["errors"],
+            novideo=totals["novideo"] + state["novideo"],
+        )
+
+    final_state = "done"
+    message = ""
+    try:
+        for root in roots:
+            try:
+                is_dir = stat_path(root, dir_timeout)[0]
+            except (DirTimeout, OSError) as e:
+                print(f"root unavailable, skipping: {root}: {e}", file=sys.stderr, flush=True)
+                totals["errors"] += 1
+                note_error(totals, f"root unavailable: {root}: {e}")
+                db.run_write(conn, lambda r=root, err=str(e): db.add_event(
+                    conn, "root_unavailable", r, err, scan_run_id=run_id
+                ))
+                continue
+            if not is_dir:
+                print(f"root not a directory, skipping: {root}", file=sys.stderr)
+                totals["errors"] += 1
+                note_error(totals, f"root not a directory: {root}")
+                db.run_write(conn, lambda r=root: db.add_event(
+                    conn, "root_not_dir", r, "root path is not a directory", scan_run_id=run_id
+                ))
+                continue
+            print(f"scanning {root} ...", flush=True)
+            state = scan_root(conn, root, ffprobe, picks, limit, rules,
+                              probe_timeout, dir_timeout, status_cb,
+                              algo_version=encode_config(cfg)["algo_version"],
+                              dir_write_cache=dir_write_cache)
+            for k in ("seen", "hits", "shrink", "lean", "dv", "nodur", "within",
+                      "errors", "ignored", "novideo", "cached", "dir_timeouts",
+                      "dir_errors", "pruned_dirs"):
+                totals[k] += state[k]
+            if state.get("last_error"):
+                totals["last_error"] = state["last_error"]
+            # NFS safety: only soft-delete missing files when this root got a
+            # full, unlimited walk with no directory errors or timeouts.
+            if (limit == 0 and not state["limited"]
+                    and state["dir_errors"] == 0 and state["dir_timeouts"] == 0):
+                clean_roots += 1
+                marked = db.run_write(
+                    conn,
+                    lambda r=root, sp=state["seen_paths"]: db.mark_missing_deleted(conn, r, sp),
+                )
+                totals["deleted_marked"] += marked
+                if marked:
+                    print(f"  marked {marked} missing file(s) as deleted under {root}", flush=True)
+            else:
+                print(f"  missing-file check skipped for {root} "
+                      f"(limit={limit} limited={state['limited']} "
+                      f"dir_errors={state['dir_errors']} dir_timeouts={state['dir_timeouts']})",
+                      flush=True)
+            if state["limited"]:
+                totals["limited"] = True
+            print(f"  done: seen={state['seen']} hits={state['hits']} "
+                  f"shrink={state['shrink']} lean={state['lean']} "
+                  f"dv={state['dv']} nodur={state['nodur']} within={state['within']} "
+                  f"novideo={state['novideo']} cached={state['cached']} "
+                  f"errors={state['errors']} ignored={state['ignored']} "
+                  f"dir_timeouts={state['dir_timeouts']}", flush=True)
+            if state["limited"]:
+                break
+    except KeyboardInterrupt:
+        final_state = "interrupted"
+        message = "scan interrupted"
+        totals["last_error"] = message
+    except Exception as e:  # record failure, then re-raise
+        final_state = "failed"
+        message = f"{type(e).__name__}: {e}"
+        totals["last_error"] = message
+        raise
+    finally:
+        if final_state == "done" and purge_days > 0 and clean_roots > 0:
+            purged = db.run_write(conn, lambda: db.purge_deleted(conn, older_than_days=purge_days))
+            if purged:
+                print(f"purged {purged} deleted entries older than {purge_days} day(s)", flush=True)
+
+        def _finish():
+            for kind, path, detail in _EVENTS:
+                db.add_event(conn, kind, path, detail, scan_run_id=run_id)
+            db.finish_scan_run(conn, run_id, totals)
+            db.set_scan_status(
+                conn, commit=False, pid=os.getpid(), state=final_state,
+                finished_at=time.time(), current_path=None,
+                seen=totals["seen"], hits=totals["hits"],
+                shrink=totals["shrink"], errors=totals["errors"],
+                novideo=totals["novideo"],
+                message=message or f"scan run {run_id} {final_state}",
+                last_error=(None if final_state == "done" and totals["errors"] == 0
+                            else (totals.get("last_error") or message
+                                  or f"{totals['errors']} error(s) during scan")),
+            )
+            db.add_event(
+                conn, "scan_" + final_state, "", json.dumps(
+                    {k: totals[k] for k in ("seen", "hits", "shrink", "novideo", "errors", "cached")}
+                ),
+                scan_run_id=run_id,
+            )
+
+        db.run_write(conn, _finish)
+        _EVENTS.clear()
+        print(f"\nscan run {run_id} {final_state}: {totals}", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

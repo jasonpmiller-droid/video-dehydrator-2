@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""vd-encode — Pipelined Video Dehydrator worker daemon (ffmpeg + libvmaf + safe swap)."""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import signal
+import sys
+import threading
+import time
+import traceback
+from pathlib import Path
+
+VD_HOME = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(VD_HOME / "lib"))
+
+from vd import config as vdcfg  # noqa: E402
+from vd import db as vddb  # noqa: E402
+from vd import encode as vdenc  # noqa: E402
+
+
+def _load_cfg(config_path: str, staging_dir_override: str | None) -> dict:
+    cfg = vdcfg.load_config(config_path)
+    if staging_dir_override:
+        cfg.setdefault("encode", {})["staging_dir"] = staging_dir_override
+    return cfg
+
+
+def worker_paused_path(db_path) -> Path:
+    """Flag file written by vd-web's Stop button; removed by Start."""
+    return Path(db_path).parent / "work" / "worker-paused"
+
+
+def job_cancel_dir(db_path) -> Path:
+    """Directory of per-job cancel request files written by vd-web (cancel-<job_id>)."""
+    return Path(db_path).parent / "work" / "job-cancel"
+
+
+class CombinedStop:
+    """Read-only view over several threading.Events: set if any of them is set.
+
+    Lets one job react to daemon shutdown, a user pause, and a per-job cancel
+    request without changing the encode engine (which only calls is_set()).
+    """
+
+    def __init__(self, *events: threading.Event):
+        self._events = events
+
+    def is_set(self) -> bool:
+        return any(e.is_set() for e in self._events)
+
+    def wait(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
+
+
+PAUSED_MESSAGE = "Paused (stopped by user — click Start to resume)"
+LISTENING_MESSAGE = "Listening for queued jobs (queue empty)"
+AUTO_QUEUE_INTERVAL_SEC = 15.0
+SUPERVISOR_TICK_SEC = 1.0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="vd-encode worker")
+    ap.add_argument("--config", default=str(VD_HOME / "config.toml"))
+    ap.add_argument("--db", default=None, help="Override DB path (for testing)")
+    ap.add_argument("--staging-dir", default=None, help="Override staging_dir (for testing)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Process next queued job and exit")
+    mode.add_argument("--job-id", type=int, default=None, help="Process a specific job ID and exit")
+    mode.add_argument("--daemon", action="store_true", help="Queue listener: process queued jobs and keep polling for new ones until stopped")
+    args = ap.parse_args()
+
+    cfg = _load_cfg(args.config, args.staging_dir)
+    enc_cfg = vdcfg.encode_config(cfg)
+    db_path = Path(args.db or vdcfg.get(cfg, "paths", "db", str(VD_HOME / "vd.db")))
+    lock_path = db_path.parent / "encode.lock"
+
+    lock_fh = open(lock_path, "w")
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("vd-encode: another worker is already running", file=sys.stderr, flush=True)
+        return 2
+    lock_fh.write(f"{os.getpid()}\n")
+    lock_fh.flush()
+
+    stop_event = threading.Event()
+
+    def _on_signal(signum, _frame):
+        print(f"vd-encode: received signal {signum}, stopping cleanly...", file=sys.stderr, flush=True)
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    conn = vddb.connect(db_path, init=True)
+    claim_lock = threading.Lock()
+    active_jobs: dict[int, str] = {}
+    paused_cap_reason: list[str] = []
+    crashed = False
+
+    try:
+        # Reconcile any previously crashed worker before claiming new work
+        vdenc.reconcile_dead_worker(conn, db_path, ignore_lock=True)
+
+        max_workers = enc_cfg["max_workers"]
+        max_vt = enc_cfg["max_vt_encodes"]
+        max_cpu = enc_cfg["max_cpu_encodes"]
+        vt_sem = threading.Semaphore(max_vt)
+        cpu_sem = threading.Semaphore(max_cpu)
+
+        vddb.set_encode_status(
+            conn, pid=os.getpid(), state="starting", job_id=None, current_path=None,
+            stage="starting", progress_pct=0.0, fps=None, speed=None, eta_sec=None,
+            power_watts=vdenc.read_power_watts(), started_at=time.time(),
+            message=f"Worker started ({max_workers} slot(s), {max_vt} VT, {max_cpu} CPU)",
+        )
+        conn.commit()
+
+        # Single-job modes (--once or --job-id)
+        if args.once or args.job_id is not None:
+            usage = vdenc.staging_usage(
+                enc_cfg["staging_dir"], enc_cfg["staging_cap_gb"], enc_cfg["min_free_gb"]
+            )
+            if usage["capped"]:
+                vddb.set_encode_status(
+                    conn, pid=os.getpid(), state="paused_cap", job_id=None, current_path=None,
+                    stage="paused_cap", progress_pct=None, fps=None, speed=None, eta_sec=None,
+                    power_watts=vdenc.read_power_watts(), message=usage["reason"],
+                )
+                conn.commit()
+                print(f"vd-encode: paused ({usage['reason']})", flush=True)
+            else:
+                jid = args.job_id if args.job_id is not None else vdenc.next_queued_job_id(conn)
+                if jid is None:
+                    vddb.set_encode_status(
+                        conn, pid=None, state="idle", job_id=None, current_path=None,
+                        stage="idle", progress_pct=None, fps=None, speed=None, eta_sec=None,
+                        power_watts=vdenc.read_power_watts(), message="Queue empty",
+                    )
+                    conn.commit()
+                    print("vd-encode: queue empty, exiting", flush=True)
+                else:
+                    active_jobs[jid] = ""
+                    print(f"vd-encode: starting job {jid}", flush=True)
+                    try:
+                        final_state = vdenc.process_job(
+                            conn, cfg, jid, stop_event, vt_sem=vt_sem, cpu_sem=cpu_sem
+                        )
+                        print(f"vd-encode: job {jid} -> {final_state}", flush=True)
+                    except Exception as exc:
+                        crashed = True
+                        err_msg = f"Uncaught exception in job {jid}: {type(exc).__name__}: {exc}"
+                        print(f"vd-encode: {err_msg}", file=sys.stderr, flush=True)
+                        traceback.print_exc(file=sys.stderr)
+                        sys.stderr.flush()
+                        try:
+                            now = time.time()
+                            def _mark_single_fail():
+                                conn.execute(
+                                    """
+                                    UPDATE jobs
+                                       SET state = 'failed', stage = 'failed', finished_at = ?,
+                                           error = ?, failure_reason = ?, note = NULL
+                                     WHERE id = ? AND state IN ('running', 'encoding', 'validating', 'queued')
+                                    """,
+                                    (now, err_msg[:500], err_msg[:500], jid),
+                                )
+                                vddb.add_event(conn, "encode_failed", str(jid), err_msg[:400])
+                            vddb.run_write(conn, _mark_single_fail)
+                        except Exception:
+                            traceback.print_exc(file=sys.stderr)
+                            sys.stderr.flush()
+                    finally:
+                        active_jobs.pop(jid, None)
+        else:
+            # Multi-worker pipelined mode. --daemon = always-on sustain daemon:
+            # stays up while idle, honors the worker-paused flag, reloads config.toml
+            # on change, and keeps the queue topped up from the files table.
+            print(
+                f"vd-encode: starting pipelined pool (max_workers={max_workers}, "
+                f"max_vt_encodes={max_vt}, max_cpu_encodes={max_cpu})"
+                + (" as always-on sustain daemon" if args.daemon else ""),
+                flush=True,
+            )
+
+            listen = bool(args.daemon)
+            pause_path = worker_paused_path(db_path)
+            cancel_dir = job_cancel_dir(db_path)
+            pause_cancel = threading.Event()   # set while worker-paused exists
+            job_cancels: dict[int, threading.Event] = {}
+            finished_jobs = [0]                # bumped when a job finishes (top-up trigger)
+            live = {"cfg": cfg, "mtime": None}
+            try:
+                live["mtime"] = os.stat(args.config).st_mtime
+            except OSError:
+                pass
+
+            def _is_paused() -> bool:
+                try:
+                    return pause_path.exists()
+                except OSError:
+                    return False
+
+            def _reload_config_if_changed() -> None:
+                try:
+                    m = os.stat(args.config).st_mtime
+                except OSError:
+                    return
+                if m == live["mtime"]:
+                    return
+                try:
+                    new_cfg = _load_cfg(args.config, args.staging_dir)
+                except Exception as exc:  # partial write or bad edit: keep previous config
+                    print(f"vd-encode: config reload failed, keeping previous settings: "
+                          f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+                    live["mtime"] = m
+                    return
+                live["cfg"] = new_cfg
+                live["mtime"] = m
+                print("vd-encode: reloaded config.toml", flush=True)
+
+            def _claim_next_job(wconn) -> tuple[int | None, dict | None, bool]:
+                """Atomically claim the next queued job under claim_lock.
+
+                Returns (job_id, cfg, should_wait).
+                """
+                with claim_lock:
+                    if stop_event.is_set() or paused_cap_reason:
+                        return None, None, False
+                    if listen and (_is_paused() or pause_cancel.is_set()):
+                        return None, None, True
+                    _reload_config_if_changed()
+                    jcfg = live["cfg"] if listen else _load_cfg(args.config, args.staging_dir)
+                    jenc = vdcfg.encode_config(jcfg)
+                    usage = vdenc.staging_usage(
+                        jenc["staging_dir"], jenc["staging_cap_gb"], jenc["min_free_gb"]
+                    )
+                    if usage["capped"]:
+                        if not paused_cap_reason:
+                            print(f"vd-encode: paused ({usage['reason']})", flush=True)
+                        paused_cap_reason[:] = [usage["reason"]]
+                        return None, None, False
+
+                    row = wconn.execute(
+                        "SELECT id, path FROM jobs WHERE state = 'queued' "
+                        "ORDER BY COALESCE(priority, 0) DESC, id ASC LIMIT 1"
+                    ).fetchone()
+                    if not row:
+                        return None, None, len(active_jobs) > 0
+
+                    jid = int(row["id"])
+                    jpath = str(row["path"] or "")
+                    def _do_claim():
+                        c = wconn.execute(
+                            """
+                            UPDATE jobs
+                               SET state = 'running', stage = 'starting', started_at = ?,
+                                   progress_pct = 0.0, note = 'Starting job…',
+                                   error = NULL, failure_reason = NULL
+                             WHERE id = ? AND state = 'queued'
+                            """,
+                            (time.time(), jid),
+                        )
+                        return c.rowcount
+
+                    rc = vddb.run_write(wconn, _do_claim)
+                    if rc != 1:
+                        return None, None, True
+                    active_jobs[jid] = jpath
+                    job_cancels[jid] = threading.Event()
+                    return jid, jcfg, False
+
+            listen_state = {"key": None}
+
+            def _record_idle_state(c, key: str, state: str, message: str) -> None:
+                """Write an idle daemon state once per transition (no DB spam)."""
+                with claim_lock:
+                    if listen_state["key"] == key or stop_event.is_set():
+                        return
+                    if key != "paused" and active_jobs:
+                        return
+                    listen_state["key"] = key
+                try:
+                    vddb.set_encode_status(
+                        c, pid=os.getpid(), state=state, job_id=None, current_path=None,
+                        stage=state, progress_pct=None, fps=None, speed=None, eta_sec=None,
+                        power_watts=None, message=message,
+                    )
+                except Exception as exc:
+                    print(f"vd-encode: could not record {state} status: {exc}", file=sys.stderr, flush=True)
+
+            def _worker_loop(slot_idx: int) -> None:
+                wconn = vddb.connect(db_path, init=False)
+                try:
+                    while not stop_event.is_set():
+                        jid, jcfg, should_wait = _claim_next_job(wconn)
+                        if jid is None:
+                            if should_wait:
+                                stop_event.wait(1.0 if listen else 2.0)
+                                continue
+                            if listen and not stop_event.is_set():
+                                with claim_lock:
+                                    capped = bool(paused_cap_reason)
+                                    reason = paused_cap_reason[0] if capped else ""
+                                if capped:
+                                    _record_idle_state(wconn, "paused_cap", "paused_cap",
+                                                       f"Listening, paused ({reason})")
+                                elif not _is_paused():
+                                    _record_idle_state(wconn, "listening", "listening", LISTENING_MESSAGE)
+                                stop_event.wait(2.5)
+                                if paused_cap_reason:
+                                    # Re-check the staging cap on the next claim.
+                                    with claim_lock:
+                                        if not active_jobs:
+                                            paused_cap_reason.clear()
+                                            listen_state["key"] = None
+                                continue
+                            break
+                        with claim_lock:
+                            listen_state["key"] = None
+                            jev = job_cancels.get(jid) or threading.Event()
+                        job_stop = CombinedStop(stop_event, pause_cancel, jev) if listen else stop_event
+
+                        print(f"vd-encode[slot {slot_idx + 1}]: starting job {jid}", flush=True)
+                        try:
+                            final_state = vdenc.process_job(
+                                wconn, jcfg, jid, job_stop, vt_sem=vt_sem, cpu_sem=cpu_sem
+                            )
+                            print(f"vd-encode[slot {slot_idx + 1}]: job {jid} -> {final_state}", flush=True)
+                        except Exception as exc:
+                            err_msg = f"Uncaught exception in job {jid}: {type(exc).__name__}: {exc}"
+                            print(f"vd-encode[slot {slot_idx + 1}]: {err_msg}", file=sys.stderr, flush=True)
+                            traceback.print_exc(file=sys.stderr)
+                            sys.stderr.flush()
+                            try:
+                                now = time.time()
+                                def _mark_slot_fail():
+                                    wconn.execute(
+                                        """
+                                        UPDATE jobs
+                                           SET state = 'failed', stage = 'failed', finished_at = ?,
+                                               error = ?, failure_reason = ?, note = NULL
+                                         WHERE id = ? AND state IN ('running', 'encoding', 'validating', 'queued')
+                                        """,
+                                        (now, err_msg[:500], err_msg[:500], jid),
+                                    )
+                                    vddb.add_event(wconn, "encode_failed", str(jid), err_msg[:400])
+                                vddb.run_write(wconn, _mark_slot_fail)
+                            except Exception:
+                                traceback.print_exc(file=sys.stderr)
+                                sys.stderr.flush()
+                        finally:
+                            with claim_lock:
+                                active_jobs.pop(jid, None)
+                                job_cancels.pop(jid, None)
+                                finished_jobs[0] += 1
+                            try:
+                                (cancel_dir / f"cancel-{jid}").unlink()
+                            except OSError:
+                                pass
+                finally:
+                    try:
+                        wconn.close()
+                    except Exception:
+                        pass
+
+            def _supervisor() -> None:
+                """Daemon tick (~1s): pause flag, per-job cancels, config reload, auto-queue top-up."""
+                from vd.autoqueue import evaluate_auto_queue, summary_line
+                sconn = vddb.connect(db_path, init=False)
+                was_paused = None
+                last_topup = 0.0
+                seen_finished = 0
+                last_block_log = [None]
+                while not stop_event.is_set():
+                    try:
+                        _reload_config_if_changed()
+                        paused = _is_paused()
+                        if paused != was_paused:
+                            if paused:
+                                pause_cancel.set()
+                                with claim_lock:
+                                    n_active = len(active_jobs)
+                                print("vd-encode: worker-paused set — pausing"
+                                      + (f", stopping {n_active} active job(s) cleanly" if n_active else ""),
+                                      flush=True)
+                            else:
+                                pause_cancel.clear()
+                                with claim_lock:
+                                    listen_state["key"] = None
+                                if was_paused:
+                                    print("vd-encode: worker-paused cleared — resuming", flush=True)
+                            was_paused = paused
+                        if paused:
+                            with claim_lock:
+                                busy = bool(active_jobs)
+                            if not busy:
+                                _record_idle_state(sconn, "paused", "paused", PAUSED_MESSAGE)
+
+                        # Per-job cancel requests from vd-web.
+                        try:
+                            reqs = list(cancel_dir.glob("cancel-*")) if cancel_dir.exists() else []
+                        except OSError:
+                            reqs = []
+                        for rp in reqs:
+                            try:
+                                cjid = int(rp.name.split("-", 1)[1])
+                            except (IndexError, ValueError):
+                                continue
+                            with claim_lock:
+                                ev = job_cancels.get(cjid)
+                                is_active = cjid in active_jobs
+                            if ev is not None and is_active:
+                                if not ev.is_set():
+                                    ev.set()
+                                    print(f"vd-encode: cancel requested for active job {cjid}", flush=True)
+                            else:
+                                # Not active here (already finished, or still queued): drop stale request.
+                                try:
+                                    st = sconn.execute("SELECT state FROM jobs WHERE id = ?", (cjid,)).fetchone()
+                                except Exception:
+                                    st = None
+                                if st is None or st["state"] not in ("running", "encoding", "validating"):
+                                    try:
+                                        rp.unlink()
+                                    except OSError:
+                                        pass
+
+                        # Rolling auto-queue top-up from the files table.
+                        with claim_lock:
+                            fin = finished_jobs[0]
+                        job_finished = fin != seen_finished
+                        seen_finished = fin
+                        now = time.monotonic()
+                        if not paused and (job_finished or now - last_topup >= AUTO_QUEUE_INTERVAL_SEC):
+                            last_topup = now
+                            aq = vdcfg.auto_queue_config(live["cfg"])
+                            if aq["enabled"]:
+                                qn = int(sconn.execute(
+                                    "SELECT COUNT(*) FROM jobs WHERE state = 'queued'").fetchone()[0])
+                                if qn < int(aq["max_queued"]):
+                                    res = evaluate_auto_queue(sconn, live["cfg"], dry_run=False)
+                                    added = res.get("queued") or []
+                                    if added:
+                                        print(f"auto-queue: added {len(added)} job(s) "
+                                              f"(queued {qn} -> {qn + len(added)}, target {aq['max_queued']}; "
+                                              f"eligible={res['eligible_total']})", flush=True)
+                                        last_block_log[0] = None
+                                    else:
+                                        line = summary_line(res)
+                                        if line != last_block_log[0]:
+                                            print(line, flush=True)
+                                            last_block_log[0] = line
+                    except Exception as exc:
+                        print(f"vd-encode: supervisor error: {type(exc).__name__}: {exc}",
+                              file=sys.stderr, flush=True)
+                    stop_event.wait(SUPERVISOR_TICK_SEC)
+
+            threads = [
+                threading.Thread(target=_worker_loop, args=(i,), name=f"vd-slot-{i + 1}", daemon=False)
+                for i in range(max_workers)
+            ]
+            sup = None
+            if listen:
+                sup = threading.Thread(target=_supervisor, name="vd-supervisor", daemon=True)
+            for t in threads:
+                t.start()
+            if sup is not None:
+                sup.start()
+            while any(t.is_alive() for t in threads):
+                for t in threads:
+                    t.join(timeout=0.5)
+            if sup is not None:
+                sup.join(timeout=3.0)
+
+            if paused_cap_reason and not listen:
+                vddb.set_encode_status(
+                    conn, pid=None, state="paused_cap", job_id=None, current_path=None,
+                    stage="paused_cap", progress_pct=None, fps=None, speed=None, eta_sec=None,
+                    power_watts=vdenc.read_power_watts(), message=paused_cap_reason[0],
+                )
+                conn.commit()
+            elif listen:
+                print("vd-encode: sustain daemon stopped" if stop_event.is_set()
+                      else "vd-encode: sustain daemon exiting", flush=True)
+            else:
+                print("vd-encode: queue empty, exiting", flush=True)
+
+        cur = conn.execute("SELECT state FROM encode_status WHERE id = 1").fetchone()
+        if not cur or cur["state"] not in ("paused_cap", "dead"):
+            vddb.set_encode_status(
+                conn, pid=None, state="idle", job_id=None, current_path=None,
+                stage="idle", progress_pct=None, fps=None, speed=None, eta_sec=None,
+                power_watts=vdenc.read_power_watts(),
+                message="Stopped" if stop_event.is_set() else "Idle",
+            )
+            conn.commit()
+    except Exception as exc:
+        crashed = True
+        err_msg = f"Worker fatal error: {type(exc).__name__}: {exc}"
+        print(f"vd-encode: {err_msg}", file=sys.stderr, flush=True)
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        try:
+            now = time.time()
+            with claim_lock:
+                stuck_ids = list(active_jobs.keys())
+
+            def _record_crash():
+                for jid in stuck_ids:
+                    conn.execute(
+                        """
+                        UPDATE jobs
+                           SET state = 'failed', stage = 'failed', finished_at = ?,
+                               error = ?, failure_reason = ?, note = NULL
+                         WHERE id = ? AND state IN ('running', 'encoding', 'validating')
+                        """,
+                        (now, err_msg[:500], err_msg[:500], jid),
+                    )
+                vddb.set_encode_status(
+                    conn, commit=False, pid=None, state="dead",
+                    job_id=stuck_ids[0] if stuck_ids else None,
+                    stage="dead", message=err_msg[:500],
+                )
+                vddb.add_event(conn, "encode_worker_dead", "", err_msg[:400])
+
+            vddb.run_write(conn, _record_crash)
+        except Exception as db_exc:
+            print(f"vd-encode: failed to record crash status in DB: {db_exc}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+        except OSError:
+            pass
+    return 1 if crashed else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        sys.exit(1)
+

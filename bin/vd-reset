@@ -1,0 +1,133 @@
+#!/opt/homebrew/bin/python3
+"""vd-reset — Master cleanup & reset CLI for Video Dehydrator 2.
+
+Defaults to --dry-run unless --yes is explicitly passed.
+Safety: NEVER touches NAS media files. .vd-originals/ backups are only
+deleted by --originals, and only with --yes (default is dry-run).
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+VD_HOME = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(VD_HOME / "lib"))
+
+from vd import config as vdcfg  # noqa: E402
+from vd import db as vddb  # noqa: E402
+from vd import encode as vdenc  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Safe cleanup / reset CLI for vd.db and local staging (never touches NAS media)."
+    )
+    ap.add_argument("--config", default=str(VD_HOME / "config.toml"))
+    ap.add_argument("--db", default=None, help="Override path to vd.db")
+    ap.add_argument("--dry-run", action="store_true", help="Preview changes without modifying anything (default if --yes omitted)")
+    ap.add_argument("--yes", action="store_true", help="Actually apply the requested reset actions")
+
+    ap.add_argument("--jobs", action="store_true", help="Clear all jobs and local staging dir (alias for --all-jobs)")
+    ap.add_argument("--all-jobs", action="store_true", help="Stop worker if running, delete all jobs, clean ~/vd/work/*")
+    ap.add_argument("--stuck-jobs", action="store_true", help="Clear running/failed/failed_check/canceled jobs and their staging dirs")
+    ap.add_argument("--deleted", action="store_true", help="Purge all soft-deleted rows from files/decisions")
+    ap.add_argument("--errors", action="store_true", help="Clear stale error banner on scan_status and encode_status")
+    ap.add_argument("--all", action="store_true", help="Run --all-jobs --deleted --errors and reset statuses to idle")
+    ap.add_argument("--wipe-files", action="store_true", help="With --all: also clear files/decisions for a fresh library scan")
+    ap.add_argument("--originals", action="store_true", help="List (dry-run) or, with --yes, permanently delete .vd-originals backups from completed swaps")
+    ap.add_argument("--stamps", action="store_true", help="List (dry-run) or, with --yes, clear versioned analysis_stamps rows")
+    args = ap.parse_args()
+
+    if not any([args.jobs, args.all_jobs, args.stuck_jobs, args.deleted, args.errors, args.all, args.originals, args.stamps]):
+        ap.print_help()
+        print("\nSpecify at least one action: --stuck-jobs, --jobs/--all-jobs, --deleted, --errors, --all, or --originals.", file=sys.stderr)
+        return 2
+
+    dry_run = (not args.yes) or args.dry_run
+    cfg = vdcfg.load_config(args.config)
+    db_path = Path(args.db or vdcfg.get(cfg, "paths", "db", str(VD_HOME / "vd.db")))
+
+    conn = vddb.connect(db_path)
+    try:
+        scopes: list[str] = []
+        if args.all:
+            scopes = ["all"]
+        else:
+            if args.jobs or args.all_jobs:
+                scopes.append("all_jobs")
+            elif args.stuck_jobs:
+                scopes.append("stuck_jobs")
+            if args.deleted:
+                scopes.append("deleted")
+            if args.errors:
+                scopes.append("errors")
+
+        mode_lbl = "DRY-RUN (no changes made; pass --yes to apply)" if dry_run else "APPLYING RESET"
+        print(f"vd-reset: {mode_lbl}")
+        print(f"  db:          {db_path}")
+        print(f"  staging_dir: {vdcfg.encode_config(cfg)['staging_dir']}")
+        if args.originals:
+            scopes.append("originals")
+        if args.stamps:
+            scopes.append("stamps")
+        print(f"  scopes:      {', '.join(scopes)}" + (" + --wipe-files" if (args.wipe_files and args.all) else ""))
+        print()
+
+        if args.originals:
+            res = vdenc.purge_all_originals(conn, dry_run=dry_run)
+            print("[originals]")
+            verb = "Would delete" if dry_run else "Deleted"
+            n = res["count"] if dry_run else res.get("count_deleted", 0)
+            b = res["bytes"] if dry_run else res.get("freed_bytes", 0)
+            print(f"  {verb} {n} .vd-originals backup(s), {b / 2**30:.2f} GiB")
+            for it in res["items"]:
+                jid = f"job #{it['job_id']}" if it.get("job_id") is not None else "job ?"
+                note = "" if it.get("job_exists") else " (history row already removed)"
+                print(f"    - {it['backup_path']}  {it['bytes'] / 2**30:.2f} GiB  {jid}{note}")
+            for err in res.get("errors") or []:
+                print(f"    ! {err}")
+            print()
+            scopes = [sc for sc in scopes if sc != "originals"]
+
+        if args.stamps:
+            sres = vddb.clear_stamps(conn, dry_run=dry_run)
+            print("[stamps]")
+            verb = "Would clear" if dry_run else "Cleared"
+            print(f"  {verb} {sres['count']} analysis_stamps row(s)")
+            print()
+            scopes = [sc for sc in scopes if sc != "stamps"]
+
+        for sc in scopes:
+            res = vdenc.perform_reset(
+                conn, cfg, sc, dry_run=dry_run, db_path=db_path,
+                wipe_files=(args.wipe_files and sc == "all"),
+            )
+            verb = "Would remove" if dry_run else "Removed"
+            print(f"[{sc}]")
+            if sc in ("stuck_jobs", "all_jobs", "all"):
+                print(f"  {verb} {res['jobs_removed']} job row(s)")
+                print(f"  {verb} {len(res['staging_dirs_removed'])} staging item(s)")
+                for p in res["staging_dirs_removed"][:10]:
+                    print(f"    - {p}")
+                if len(res["staging_dirs_removed"]) > 10:
+                    print(f"    ... and {len(res['staging_dirs_removed']) - 10} more")
+                if res.get("worker_stopped") and res["worker_stopped"].get("stopped"):
+                    print(f"  Stopped vd-encode worker (pid {res['worker_stopped']['pid']})")
+            if sc in ("deleted", "all"):
+                print(f"  {verb} {res['deleted_purged']} soft-deleted file row(s)")
+            if sc in ("errors", "all"):
+                print(f"  {'Would clear' if dry_run else 'Cleared'} stale error banners on scan_status / encode_status")
+            if args.wipe_files and sc == "all":
+                print(f"  {verb} {res['files_wiped']} library file/decision row(s) (--wipe-files)")
+        if args.originals and not dry_run:
+            print("\nNote: NAS media files are never touched. --originals --yes deleted listed .vd-originals backups.")
+        else:
+            print("\nNote: NAS media files and .vd-originals/ are never touched" + (" (dry-run)." if args.originals else "."))
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

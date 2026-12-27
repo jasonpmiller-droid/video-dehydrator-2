@@ -1,0 +1,30 @@
+# Runtime database (SQLite + WAL/SHM)
+vd.db
+vd.db-*
+
+# Staging, control flags, and local backups
+work/
+backups/
+tmp/
+
+# Logs
+*.log
+*.err
+
+# Local configuration (commit config.toml.example instead)
+config.toml
+config.toml.bak
+
+# Installed/generated LaunchDaemon plists (commit launchd/*.plist.example instead)
+com.example.*.plist
+com.*.vd-*.plist
+
+# Lock files
+*.lock
+
+# Python
+__pycache__/
+*.pyc
+
+# macOS
+.DS_Store

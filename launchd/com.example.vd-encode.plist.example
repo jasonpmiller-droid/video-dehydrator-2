@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.example.vd-encode</string>
+    <key>UserName</key>
+    <string>&lt;USER&gt;</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>/opt/homebrew/bin/python3 -u /Users/&lt;USER&gt;/vd/bin/vd-encode --config /Users/&lt;USER&gt;/vd/config.toml --daemon</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>/Users/&lt;USER&gt;</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>/Users/&lt;USER&gt;/vd</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/&lt;USER&gt;/vd/encode.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/&lt;USER&gt;/vd/encode.err</string>
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>

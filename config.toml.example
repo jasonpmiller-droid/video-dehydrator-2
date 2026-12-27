@@ -1,0 +1,118 @@
+# Video Dehydrator 2 configuration — copy to config.toml and edit.
+# See docs/CONFIGURATION.md for every key.
+
+[paths]
+db = "/Users/<USER>/vd/vd.db"          # keep on local disk, not NFS
+ffmpeg = "/opt/homebrew/bin/ffmpeg"    # must include libvmaf
+ffprobe = "/opt/homebrew/bin/ffprobe"
+handbrake = ""                         # legacy, unused
+
+[web]
+# The UI has no authentication; bind to a trusted network only.
+host = "0.0.0.0"
+port = 8090
+
+[scan]
+# Media roots to scan. Local folders or NFS mounts.
+roots = [
+  "/mnt/media/Movies",
+  "/mnt/media/TV",
+]
+# Stop after N bloated/shrink files per root (0 = no limit)
+limit = 0
+# Stored only; the scheduled scan time is set in the scan LaunchDaemon.
+interval_hours = 6
+# Folders the scanner prunes. A bare name matches any folder with that name;
+# an entry containing "/" is relative to a root, or absolute.
+# Hidden folders (starting with ".") are always skipped.
+ignore_dirs = []
+# NFS hang protection: kill an ffprobe call / directory listing after N seconds
+probe_timeout_sec = 30
+dir_timeout_sec = 60
+# Days to keep rows for files marked deleted before the scanner purges them
+# (0 = never purge automatically; use the dashboard's Purge deleted button)
+purge_deleted_days = 30
+
+[budget]
+# Budget picks per anchor: half (0.5x), recommended (1.0x), plus (1.5x), double (2.0x)
+# Anchors: 2160, 1080, 720, 480
+picks = "2160=recommended;1080=recommended;720=recommended;480=recommended"
+# Reference numbers for 1080p shown in the budget table.
+# Note: scan verdicts currently use built-in reference values plus the picks above.
+target_kbps = 3000
+budget_gibph = 2.0
+budget_hevc_gibph = 3.0
+
+[encode]
+# Algorithm generation used for stamps and output metadata
+algo_version = 1
+
+# auto | vt_h265_10bit | vt_h264 | x265_10bit | x264
+default_preset = "auto"
+vt_h265_q = 65
+vt_h264_q = 65
+x265_crf = 19
+x265_preset = "slow"
+x265_tune = ""          # "", grain, animation
+x264_crf = 22
+x264_preset = "medium"
+x264_tune = ""          # "", film, animation, grain, fastdecode
+
+# 3-band VMAF swap policy
+auto_approve_enabled = true
+vmaf_auto_mean = 96.0   # Auto-Approve: mean >= this AND P5 >= vmaf_auto_p5
+vmaf_auto_p5 = 93.0
+vmaf_min_mean = 93.0    # Auto-Fail: mean < this OR P5 < vmaf_min_p5
+vmaf_min_p5 = 89.0
+min_save_pct = 15.0     # minimum size reduction for an encode to pass
+vmaf_samples = 6
+vmaf_sample_sec = 10
+
+# Staging (keep on local disk)
+staging_dir = "/Users/<USER>/vd/work"
+staging_cap_gb = 500
+min_free_gb = 50
+stall_timeout_sec = 600
+
+# Worker pool (1-4 each; restart the encode daemon after changing)
+max_workers = 2
+max_vt_encodes = 1
+max_cpu_encodes = 1
+
+# Heavy Audio badge thresholds: audio share of the file, by resolution
+audio_warn_pct_sd = 25
+audio_warn_pct_720 = 20
+audio_warn_pct_1080 = 15
+audio_warn_pct_4k = 10
+
+# Language and heavy-audio policies (off = copy all tracks unchanged)
+audio_filter_languages = false
+sub_filter_languages = false
+keep_languages = "eng,spa,und"
+audio_compress_heavy = false
+audio_heavy_kbps = 384
+audio_aac_stereo_kbps = 192
+audio_aac_surround_kbps = 384
+
+[auto_queue]
+# Rolling auto-queue maintained by vd-encode --daemon. Off by default:
+# use Settings > Preview Auto-Queue before enabling.
+enabled = false
+# Candidate verdicts: ["bloated", "shrink"] or ["bloated"]
+verdicts = ["bloated", "shrink"]
+# Minimum forecast potential savings, percent of file size
+min_pct = 30.0
+# Rolling watermark: keep at most this many queued jobs
+max_queued = 5
+# Add nothing while this many (or more) jobs are awaiting review
+max_pending_review = 10
+# Minimum free GB on the staging volume
+min_free_gb = 50.0
+# File must not have been modified in the last N minutes
+settle_minutes = 15.0
+# Hold Dolby Vision / HDR10 / HDR10+ / HLG files for manual queueing
+skip_hdr = true
+# Optional subset of scan roots (empty = all roots)
+roots = []
+# Preset for auto-queued jobs (empty = encode.default_preset)
+preset = ""
