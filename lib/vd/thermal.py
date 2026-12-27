@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Temperature module for vd-web. Reads macOS temperature sensors via smctemp."""
+"""Telemetry for vd-web: macOS sensors via smctemp/ioreg, Linux via hwmon and nvidia-smi."""
+import glob
+import os
+import shutil
 import subprocess
 import re
 import json
+import sys
 import time
 
 SMCTEMP = "/opt/homebrew/bin/smctemp"
@@ -54,6 +58,9 @@ def _run_smctemp_list():
 
 def get_cpu_gpu_temps():
     """Get CPU and GPU temps from smctemp -c / -g."""
+    if sys.platform.startswith("linux"):
+        lin = get_linux_telemetry()
+        return {k: lin[k] for k in ("cpu", "gpu") if lin.get(k) is not None}
     temps = {}
     for flag, name in (("-c", "cpu"), ("-g", "gpu")):
         try:
@@ -102,6 +109,18 @@ def get_fan_info():
 
 def get_thermal_sensors():
     """Get all available temperature sensors."""
+    if sys.platform.startswith("linux"):
+        lin = get_linux_telemetry()
+        out = {"power_source": lin["power_source"]}
+        cg = {k: lin[k] for k in ("cpu", "gpu") if lin.get(k) is not None}
+        if cg:
+            out["cpu_gpu"] = cg
+        if lin["sensors"]:
+            out["sensors"] = lin["sensors"]
+        for k in ("gpu_watts", "battery_pct"):
+            if lin.get(k) is not None:
+                out[k] = lin[k]
+        return out
     sensors = {}
 
     # Battery temps from ioreg
@@ -129,6 +148,146 @@ def get_thermal_sensors():
         sensors["fans"] = fans
 
     return sensors
+
+
+# ---------------------------------------------------------------------------
+# Linux (stdlib only)
+# ---------------------------------------------------------------------------
+HWMON_ROOT = "/sys/class/hwmon"
+POWER_SUPPLY_ROOT = "/sys/class/power_supply"
+# CPU sensor drivers in preference order.
+CPU_HWMON = ("k10temp", "coretemp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal", "acpitz")
+GPU_HWMON = ("amdgpu", "radeon", "nouveau", "i915", "xe")
+_LINUX_CACHE: dict = {}
+_LINUX_CACHE_TIME = 0.0
+_LINUX_CACHE_TTL = 2.0
+
+
+def _read_text(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _read_int(path):
+    v = _read_text(path)
+    try:
+        return int(v) if v is not None else None
+    except ValueError:
+        return None
+
+
+def _hwmon_temps(hwmon_root=None):
+    """Return {driver: [(label, celsius), ...]} from sysfs hwmon."""
+    found = {}
+    for d in sorted(glob.glob(os.path.join(hwmon_root or HWMON_ROOT, "hwmon*"))):
+        name = _read_text(os.path.join(d, "name"))
+        if not name:
+            continue
+        for inp in sorted(glob.glob(os.path.join(d, "temp*_input"))):
+            milli = _read_int(inp)
+            if milli is None or not (-40000 < milli < 150000):
+                continue
+            idx = os.path.basename(inp)[:-len("_input")]
+            label = _read_text(os.path.join(d, idx + "_label")) or idx
+            found.setdefault(name, []).append((label, round(milli / 1000.0, 1)))
+    return found
+
+
+def _pick_cpu(temps):
+    for drv in CPU_HWMON:
+        vals = temps.get(drv)
+        if not vals:
+            continue
+        for want in ("Tctl", "Tdie", "Package id 0"):
+            for label, c in vals:
+                if label == want:
+                    return drv, c
+        return drv, max(c for _, c in vals)
+    return None, None
+
+
+def _nvidia_smi():
+    """Return (max_temp_c, total_watts) across NVIDIA GPUs, or (None, None)."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None, None
+    try:
+        r = subprocess.run([smi, "--query-gpu=temperature.gpu,power.draw",
+                            "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    if r.returncode != 0:
+        return None, None
+    temps, watts = [], []
+    for line in r.stdout.splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 2:
+            continue
+        for raw, bucket in ((parts[0], temps), (parts[1], watts)):
+            try:
+                bucket.append(float(raw))
+            except ValueError:
+                pass
+    return (max(temps) if temps else None), (round(sum(watts), 2) if watts else None)
+
+
+def _linux_power(ps_root=None):
+    """Return (power_source, battery_pct, external_connected)."""
+    root = ps_root or POWER_SUPPLY_ROOT
+    bats = sorted(glob.glob(os.path.join(root, "BAT*")))
+    bats = [b for b in bats if (_read_text(os.path.join(b, "scope")) or "").lower() != "device"]
+    if not bats:
+        return "AC", None, True
+    caps = [c for c in (_read_int(os.path.join(b, "capacity")) for b in bats) if c is not None]
+    pct = round(sum(caps) / len(caps)) if caps else None
+    ac = None
+    for d in sorted(glob.glob(os.path.join(root, "*"))):
+        if (_read_text(os.path.join(d, "type")) or "") in ("Mains", "USB"):
+            online = _read_int(os.path.join(d, "online"))
+            if online is not None:
+                ac = bool(ac) or online == 1
+    if ac is None:
+        statuses = [(_read_text(os.path.join(b, "status")) or "").lower() for b in bats]
+        ac = not any(s == "discharging" for s in statuses)
+    return ("AC" if ac else "Battery"), pct, ac
+
+
+def get_linux_telemetry():
+    """CPU/GPU temps, GPU watts and power source on Linux. Briefly cached."""
+    global _LINUX_CACHE, _LINUX_CACHE_TIME
+    now = time.time()
+    if _LINUX_CACHE and (now - _LINUX_CACHE_TIME) < _LINUX_CACHE_TTL:
+        return dict(_LINUX_CACHE)
+    temps = _hwmon_temps()
+    cpu_drv, cpu = _pick_cpu(temps)
+    gpu, gpu_watts = _nvidia_smi()
+    if gpu is None:
+        for drv in GPU_HWMON:
+            if temps.get(drv):
+                gpu = max(c for _, c in temps[drv])
+                break
+    source, pct, ac = _linux_power()
+    sensors = []
+    for drv in (cpu_drv, *GPU_HWMON):
+        for label, c in temps.get(drv, []) if drv else []:
+            sensors.append({"key": drv, "label": f"{drv} {label}", "temp": c})
+    info = {
+        "cpu": cpu,
+        "cpu_sensor": cpu_drv,
+        "gpu": gpu,
+        "gpu_watts": gpu_watts,
+        "power_source": source,
+        "battery_pct": pct,
+        "external_connected": ac,
+        "sensors": sensors,
+    }
+    _LINUX_CACHE = info
+    _LINUX_CACHE_TIME = now
+    return dict(info)
 
 
 if __name__ == "__main__":

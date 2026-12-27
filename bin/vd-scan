@@ -32,7 +32,7 @@ from vd.core import (  # noqa: E402
     bloat_decision, Decision, NoVideoPicture, check_dir_writable,
 )
 from vd import db  # noqa: E402
-from vd.config import load_config, parse_picks, purge_deleted_days, encode_config  # noqa: E402
+from vd.config import load_config, parse_picks, purge_deleted_days, encode_config, find_tool  # noqa: E402
 
 COMMIT_EVERY = 25  # flush buffered rows to the DB every N files
 
@@ -433,7 +433,7 @@ def main():
     scan_cfg = cfg.get("scan", {})
     db_path = args.db or cfg.get("paths", {}).get("db") or str(VD_HOME / "vd.db")
     roots = args.roots or scan_cfg.get("roots") or []
-    ffprobe = args.ffprobe or cfg.get("paths", {}).get("ffprobe") or "ffprobe"
+    ffprobe = args.ffprobe or find_tool("ffprobe", cfg.get("paths", {}).get("ffprobe"))
     limit = args.limit if args.limit is not None else int(scan_cfg.get("limit", 0) or 0)
     probe_timeout = args.probe_timeout or float(scan_cfg.get("probe_timeout_sec", 30) or 30)
     dir_timeout = args.dir_timeout or float(scan_cfg.get("dir_timeout_sec", 60) or 60)

@@ -1,6 +1,6 @@
 # Video Dehydrator 2
 
-**Video Dehydrator 2** is a headless video-library optimizer for macOS on Apple Silicon. It scans media folders (typically on a NAS mounted over NFS), finds files that are larger than they need to be, re-encodes them with ffmpeg (Apple VideoToolbox hardware or CPU x265/x264), checks the result with structural checks and **VMAF**, and only then replaces the original. Every replacement is **non-destructive**: the original is moved into a hidden `.vd-originals/` folder next to the file, so any swap can be undone.
+**Video Dehydrator 2** is a headless video-library optimizer for macOS on Apple Silicon and for Linux. It scans media folders (typically on a NAS mounted over NFS), finds files that are larger than they need to be, re-encodes them with ffmpeg (Apple VideoToolbox or NVIDIA NVENC hardware, or CPU x265/x264), checks the result with structural checks and **VMAF**, and only then replaces the original. Every replacement is **non-destructive**: the original is moved into a hidden `.vd-originals/` folder next to the file, so any swap can be undone.
 
 A small local web UI (`vd-web`) shows candidates, folders, the encode queue, review comparisons, history, and settings. Three independent processes share one SQLite database:
 
@@ -16,14 +16,14 @@ Video Dehydrator 2 was inspired by the original Windows **Video Dehydrator** app
 
 The original app introduced the core idea and much of the decision logic that this project carries forward: walking a library, comparing each file's size per hour against a resolution-scaled budget, classifying files as bloated or shrinkable, and shrinking them while keeping the originals recoverable. Several parts of this codebase are direct descendants of that design (for example the budget anchors, the bloat decision ladder, and the list of scanned video extensions, which are noted in the source as coming from the original `Engine.ps1`).
 
-Video Dehydrator 2 is a separate, macOS-oriented reimplementation: headless background services, a browser UI, VMAF-based quality gating, and a rolling auto-queue.
+Video Dehydrator 2 is a separate reimplementation: headless background services, a browser UI, VMAF-based quality gating, and a rolling auto-queue.
 
 ## Architecture at a glance
 
 ```mermaid
 flowchart LR
     NAS[(Media roots<br/>local disk or NFS)]
-    subgraph Host["macOS host"]
+    subgraph Host["macOS or Linux host"]
         SCAN["vd-scan<br/>(scheduled discovery)"]
         DB[("vd.db<br/>SQLite, WAL")]
         ENC["vd-encode --daemon<br/>(sustain daemon)"]
@@ -70,30 +70,33 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for details.
 
 ## Platform Support & Roadmap
 
-- **Current release:** macOS on Apple Silicon. Encoding uses the hardware `hevc_videotoolbox` / `h264_videotoolbox` encoders by default, with CPU `libx265` / `libx264` as fallback.
-- **Planned next:** distro-agnostic **Linux** support that is portable across distributions rather than tied to Debian, using CPU `libx265` / `libx264` and non-VideoToolbox hardware encoders (VAAPI, NVENC, QSV) where available. **Windows** support is planned after Linux.
+- **macOS on Apple Silicon:** encoding uses the hardware `hevc_videotoolbox` / `h264_videotoolbox` encoders by default, with CPU `libx265` / `libx264` as fallback. Services run under `launchd`.
+- **Linux (distro-agnostic):** encoding uses NVIDIA NVENC (`hevc_nvenc` 10-bit / `h264_nvenc`) when a working NVIDIA GPU is detected, otherwise CPU `libx265` / `libx264`. Services run under `systemd`.
+- **Planned next:** VAAPI and QSV hardware presets, and **Windows** support.
 - The core requirements are Python 3.11+ and `ffmpeg`/`ffprobe` with `libvmaf`; systems without VideoToolbox can use the CPU encoders.
 
 ## Prerequisites
 
-- macOS on Apple Silicon (VideoToolbox HEVC/H.264 hardware encoding; the code also uses `ioreg` for power telemetry).
+- macOS on Apple Silicon (VideoToolbox HEVC/H.264 hardware encoding; the code also uses `ioreg` for power telemetry), or a Linux distribution (telemetry comes from `/sys/class/hwmon` and, if present, `nvidia-smi`).
 - `python3` 3.11 or newer (configuration is read with the standard-library `tomllib`). The Homebrew path `/opt/homebrew/bin/python3` is assumed by the LaunchDaemon templates.
-- `ffmpeg` and `ffprobe` on `PATH` or configured in `[paths]`, built with:
+- `ffmpeg` and `ffprobe` configured in `[paths]`, placed in `<repo>/tools/`, or on `PATH`, built with:
   - `libvmaf` (quality scoring),
-  - `hevc_videotoolbox` and `h264_videotoolbox`,
+  - `hevc_videotoolbox` and `h264_videotoolbox` (macOS) or `hevc_nvenc` and `h264_nvenc` (optional, NVIDIA GPUs),
   - `libx265` and `libx264`,
   - ideally Apple AudioToolbox AAC (`aac_at`); the native `aac` encoder is used as a fallback.
-- Optional: `smctemp` (Homebrew) for CPU/GPU temperatures in the dashboard.
+- Optional on macOS: `smctemp` (Homebrew) for CPU/GPU temperatures in the dashboard.
+
+Many Linux distributions ship an `ffmpeg` without `libvmaf`. Put a static build that includes `libvmaf` (for example the `linux64-gpl` archives from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases)) at `tools/ffmpeg` and `tools/ffprobe`; it is picked up automatically and the system `ffmpeg` is left alone. For NVENC, choose a build whose NVENC API your NVIDIA driver supports.
 - Media roots readable by the service user. Swaps additionally need write access to the containing folder (see [docs/OPERATIONS.md](docs/OPERATIONS.md) for NFS notes).
 
 Check your ffmpeg build:
 
 ```bash
 ffmpeg -hide_banner -filters | grep libvmaf
-ffmpeg -hide_banner -encoders | grep -E 'videotoolbox|libx265|libx264|aac_at'
+ffmpeg -hide_banner -encoders | grep -E 'videotoolbox|nvenc|libx265|libx264|aac_at'
 ```
 
-## Quick Install (macOS / Apple Silicon)
+## Quick Install (macOS / Apple Silicon and Linux)
 
 From a checkout of this repository, run the installer:
 
@@ -115,7 +118,15 @@ Finally it asks how the background services should run:
 
 Useful options: `--help`, `--dry-run` (renders into `launchd/generated/` without changing `config.toml` or `launchd`), `--mode user|system|manual`, `--roots`, `--staging`, `--port`, `--scan-time`, and `--yes` for non-interactive runs. Rendered plists in `launchd/generated/` are git-ignored.
 
-If your media lives on a network share or in a protected folder, grant **Full Disk Access** to the services (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
+On Linux the same installer checks `python3` 3.11+, `ffmpeg`/`ffprobe` (preferring `tools/`), `libvmaf`, and the available encoders, and prints `apt`/`dnf`/`pacman` hints if something is missing. Its service choices use `systemd`:
+
+| Choice | What it does |
+| --- | --- |
+| **Run as current user (Requires login / systemd linger)** | Writes `vd-web.service`, `vd-encode.service`, `vd-scan.service`, and `vd-scan.timer` into `~/.config/systemd/user/` and offers `systemctl --user enable --now vd-web vd-encode vd-scan.timer`. No `sudo`. It also checks whether linger is enabled. |
+| **Run as system service (Requires privileged installation)** | Renders the same units with `User=<you>` into `systemd/generated/system/` and offers `sudo install` into `/etc/systemd/system/` plus `sudo systemctl enable --now ...`, or prints those commands. |
+| **Skip service setup (run manually in foreground)** | Prints the foreground commands. |
+
+On macOS, if your media lives on a network share or in a protected folder, grant **Full Disk Access** to the services (see [docs/OPERATIONS.md](docs/OPERATIONS.md)).
 
 ### Manual install
 
@@ -146,7 +157,7 @@ If your media lives on a network share or in a protected folder, grant **Full Di
 
    Open `http://localhost:8090` (or the configured `[web] port`).
 
-5. Install the three LaunchDaemons so scanning, encoding, and the UI start at boot. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+5. Install the three LaunchDaemons (macOS) or the systemd units (Linux) so scanning, encoding, and the UI start at boot. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 6. Leave **Enable rolling auto-queue** off until you have used **Preview Auto-Queue** in Settings and are happy with what it would pick.
 
@@ -159,9 +170,9 @@ If your media lives on a network share or in a protected folder, grant **Full Di
 | [docs/ENCODING-AND-QUALITY.md](docs/ENCODING-AND-QUALITY.md) | Budgets and verdicts, `auto` pre-analysis, encoders, worker pool, VMAF policy, review, swap and undo, audio policies. |
 | [docs/AUTO-QUEUE.md](docs/AUTO-QUEUE.md) | Rolling buffer, global gates, per-file filters, preview, priorities. |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Full `config.toml` reference. |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | LaunchDaemons, permissions, backups, logs, maintenance, troubleshooting. |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | LaunchDaemons and systemd units, permissions, backups, logs, maintenance, troubleshooting. |
 
-Example files: [`config.toml.example`](config.toml.example) and [`launchd/`](launchd/).
+Example files: [`config.toml.example`](config.toml.example), [`launchd/`](launchd/), and [`systemd/`](systemd/).
 
 ## Screenshots
 

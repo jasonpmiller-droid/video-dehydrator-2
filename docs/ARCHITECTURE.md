@@ -1,6 +1,6 @@
 # Architecture
 
-Video Dehydrator 2 runs as three independent processes on one macOS host. They coordinate through one SQLite database and a few small files. No process supervises the others.
+Video Dehydrator 2 runs as three independent processes on one macOS or Linux host. They coordinate through one SQLite database and a few small files. No process supervises the others.
 
 ## The three processes
 
@@ -22,7 +22,7 @@ CLI: `--config`, `--db`, `--roots`, `--ffprobe`, `--limit`, `--picks`, `--probe-
 
 ### `vd-encode --daemon` — sustain daemon
 
-Started by `launchd` at boot and kept alive. Its supervisor thread ticks about once per second and:
+Started by `launchd` or `systemd` at boot and kept alive. Its supervisor thread ticks about once per second and:
 
 - reloads `config.toml` when it changes (worker-pool sizes excepted);
 - watches `work/worker-paused`; while it exists the daemon claims no jobs, asks active jobs to stop cleanly, and reports `paused`;
@@ -111,7 +111,7 @@ One row per encode attempt; the same row moves through the lifecycle.
 
 Indexes: `idx_jobs_state`, `idx_jobs_path`.
 
-Job states used by the code include `queued`, `running` (with stages such as `analyzing`, `waiting_vt`, `waiting_cpu`, `encoding`, `checking`, `checking_decode`, `checking_vmaf`, `extracting_frames`, `swapping`), `awaiting_review`, `completed`, `skipped_optimal`, `failed`, `failed_check`, `rejected`, `canceled`, and `reverted`.
+Job states used by the code include `queued`, `running` (with stages such as `analyzing`, `waiting_hw`, `waiting_cpu`, `encoding`, `checking`, `checking_decode`, `checking_vmaf`, `extracting_frames`, `swapping`), `awaiting_review`, `completed`, `skipped_optimal`, `failed`, `failed_check`, `rejected`, `canceled`, and `reverted`.
 
 ### Other tables
 
@@ -133,7 +133,7 @@ Job states used by the code include `queued`, `running` (with stages such as `an
 - **`encode.lock`** ensures a single `vd-encode`. A second instance exits with code 2.
 - **`scan.lock`** ensures a single `vd-scan`.
 - **Claiming.** Inside the daemon, `claim_lock` serializes selection; the claim itself is `UPDATE jobs SET state = 'running' ... WHERE id = ? AND state = 'queued'`, and succeeds only if exactly one row changed.
-- **Encoder semaphores.** `vt_sem` (`max_vt_encodes`) and `cpu_sem` (`max_cpu_encodes`) limit simultaneous hardware and software encodes while analysis and checks overlap.
+- **Encoder semaphores.** `hw_sem` (`max_hw_encodes`) and `cpu_sem` (`max_cpu_encodes`) limit simultaneous hardware and software encodes while analysis and checks overlap.
 
 ## Priorities
 

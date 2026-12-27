@@ -1,6 +1,6 @@
 # Operations
 
-How to install, run, back up, and troubleshoot Video Dehydrator 2 on macOS.
+How to install, run, back up, and troubleshoot Video Dehydrator 2 on macOS and Linux.
 
 ## Services
 
@@ -54,6 +54,30 @@ To pause encoding without unloading the daemon, use **Stop Worker** in the UI. T
 
 As an alternative without `sudo`, the same plists can be installed as LaunchAgents in `~/Library/LaunchAgents/` (remove the `UserName` key) and loaded with `launchctl bootstrap gui/$(id -u) ...`. LaunchAgents run only while that user is logged in.
 
+## Linux services (systemd)
+
+Templates are in [`systemd/`](../systemd/). `scripts/install.sh` renders them for you.
+
+| Unit | Purpose |
+| --- | --- |
+| `vd-web.service` | Dashboard, always on. |
+| `vd-encode.service` | Encode daemon, always on. |
+| `vd-scan.service` | One-shot scan. |
+| `vd-scan.timer` | Starts `vd-scan.service` daily (`OnCalendar`). |
+
+Per-user units live in `~/.config/systemd/user/` (omit `User=` and use `WantedBy=default.target`):
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now vd-web vd-encode vd-scan.timer
+systemctl --user status vd-encode
+systemctl --user restart vd-encode vd-web
+systemctl --user start vd-scan.service
+loginctl show-user "$USER" --property=Linger   # sudo loginctl enable-linger "$USER" to run without a login
+```
+
+System units live in `/etc/systemd/system/` with `User=<your user>` and use the same commands with `sudo systemctl`.
+
 ## Full Disk Access
 
 macOS privacy protection (TCC) can block background services from reading network volumes or protected folders. If scans see empty folders or "Operation not permitted" errors:
@@ -69,7 +93,7 @@ macOS privacy protection (TCC) can block background services from reading networ
 - On NFSv3 mounts from a Synology NAS, permission mapping can be misleading: `os.access(..., W_OK)` may check the local user id against a different remote id (for example when the export maps all users to admin). Video Dehydrator therefore tests writability by creating and immediately deleting a hidden zero-byte file `.vd-write-test.<pid>.<thread>` in the folder. It never touches media files.
 - The result is cached in `files.dir_writable` and `files.dir_perm_info` (owner uid/gid and mode). Auto-queue skips folders that are not writable, and auto-approve falls back to manual review when a folder is read-only.
 - If a swap fails with a permissions error, fix the folder permissions on the NAS and retry **Approve**. The staged encode is kept while the job waits for review.
-- Keep `vd.db` and the staging directory on the Mac's local disk. SQLite WAL over NFS is not supported.
+- Keep `vd.db` and the staging directory on the host's local disk. SQLite WAL over NFS is not supported.
 
 ## Files and logs
 

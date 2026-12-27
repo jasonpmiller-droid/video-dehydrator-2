@@ -11,6 +11,7 @@ import shlex
 import shutil
 import sqlite3
 import subprocess
+import sys
 import threading
 import time
 from vd.core import (
@@ -26,6 +27,7 @@ from typing import Callable
 
 from vd import config as vdcfg
 from vd import db as vddb
+from vd import platform as vdplat
 
 try:
     from vd import thermal as vdthermal
@@ -35,6 +37,14 @@ except Exception:
 
 def read_power_watts() -> float | None:
     """Read live system input power (Watts) from AppleSmartBattery via ioreg (no sudo)."""
+    if sys.platform.startswith("linux"):
+        # No generic system-power sensor on Linux; report NVIDIA GPU draw when available.
+        if vdthermal is None:
+            return None
+        try:
+            return vdthermal.get_linux_telemetry().get("gpu_watts")
+        except Exception:
+            return None
     try:
         r = subprocess.run(
             ["/usr/sbin/ioreg", "-rn", "AppleSmartBattery"],
@@ -66,6 +76,24 @@ def read_system_telemetry() -> dict:
         "cpu_temp": None,
         "gpu_temp": None,
     }
+    if sys.platform.startswith("linux"):
+        info.update({"power_source": "AC", "external_connected": True, "gpu_watts": None,
+                     "power_kind": None})
+        if vdthermal is not None:
+            try:
+                lin = vdthermal.get_linux_telemetry()
+                info["power_source"] = lin["power_source"]
+                info["external_connected"] = lin["external_connected"]
+                info["battery_pct"] = lin["battery_pct"]
+                info["cpu_temp"] = lin["cpu"]
+                info["gpu_temp"] = lin["gpu"]
+                info["gpu_watts"] = lin["gpu_watts"]
+                if lin["gpu_watts"] is not None:
+                    info["power_watts"] = lin["gpu_watts"]
+                    info["power_kind"] = "gpu"
+            except Exception:
+                pass
+        return info
     try:
         r = subprocess.run(
             ["/usr/sbin/ioreg", "-rn", "AppleSmartBattery"],
@@ -996,6 +1024,35 @@ def build_ffmpeg_cmd(
             "-c:v", "h264_videotoolbox",
             "-q:v", str(q),
         ]
+    elif preset == "nvenc_h265_10bit":
+        cq = int(quality_override) if quality_override is not None else int(enc_cfg.get("nvenc_hevc_cq", 24))
+        eff_quality = f"cq={cq}"
+        cmd += [
+            "-c:v", "hevc_nvenc",
+            "-profile:v", "main10",
+            "-pix_fmt", "p010le",
+            "-rc", "vbr",
+            "-cq", str(cq),
+            "-b:v", "0",
+            "-preset", "p6",
+            "-multipass", "qres",
+            "-spatial-aq", "1",
+            "-temporal-aq", "1",
+            "-tag:v", "hvc1",
+        ]
+    elif preset == "nvenc_h264":
+        cq = int(quality_override) if quality_override is not None else int(enc_cfg.get("nvenc_h264_cq", 22))
+        eff_quality = f"cq={cq}"
+        cmd += [
+            "-c:v", "h264_nvenc",
+            "-pix_fmt", "yuv420p",
+            "-rc", "vbr",
+            "-cq", str(cq),
+            "-b:v", "0",
+            "-preset", "p6",
+            "-spatial-aq", "1",
+            "-temporal-aq", "1",
+        ]
     elif preset == "x265_10bit":
         crf = int(quality_override) if quality_override is not None else int(enc_cfg.get("x265_crf", 19))
         spd = str(preset_speed_override or enc_cfg.get("x265_preset", "slow"))
@@ -1628,7 +1685,7 @@ def _ffprobe_bin_for(ffmpeg_bin: str) -> str:
     cand = Path(ffmpeg_bin).with_name("ffprobe")
     if cand.exists():
         return str(cand)
-    return "ffprobe"
+    return vdplat.find_tool("ffprobe")
 
 
 def _probe_fps(ffprobe_bin: str, path: str) -> float:
@@ -2438,7 +2495,7 @@ def requeue_job(
         # Preset changed and no tune supplied: drop a tune that the new encoder cannot use.
         new_tune = ""
     allowed_tunes = vdcfg.SUPPORTED_X264_TUNES if new_preset == "x264" else vdcfg.SUPPORTED_X265_TUNES
-    if new_preset in ("auto", "vt_h265_10bit", "vt_h264"):
+    if new_preset == "auto" or vdplat.is_hw_preset(new_preset):
         if tune is not None:
             new_tune = ""
     elif new_tune not in allowed_tunes:
@@ -2708,6 +2765,22 @@ def _score_clip_vmaf(
     return best
 
 
+def auto_hw_ladder(ffmpeg_bin: str) -> list[tuple[str, int, str]]:
+    """Hardware steps of the auto pre-analysis ladder for this host.
+
+    Returns [(preset, quality, label), ...]: a first try and a higher-quality retry,
+    or [] when no usable hardware encoder exists.
+    """
+    caps = vdplat.detect_capabilities(ffmpeg_bin)
+    if caps["os"] == "darwin" and (caps["has_vt_hevc"] or vdplat.probe_failed(ffmpeg_bin)):
+        return [("vt_h265_10bit", 55, "vt_h265_10bit q=55"),
+                ("vt_h265_10bit", 65, "vt_h265_10bit q=65")]
+    if caps["has_nvenc_hevc"]:
+        return [("nvenc_h265_10bit", 26, "nvenc_h265_10bit cq=26"),
+                ("nvenc_h265_10bit", 22, "nvenc_h265_10bit cq=22")]
+    return []
+
+
 def analyze_file_for_encode(
     ffmpeg_bin: str,
     ffprobe_bin: str,
@@ -2908,22 +2981,26 @@ def analyze_file_for_encode(
         trials: list[dict] = []
         winner: dict | None = None
 
-        # Ladder Step 1: fast hardware VT H.265 10-bit @ q=55
-        t1 = _run_trial("vt_h265_10bit", 55, None, "vt_h265_10bit q=55", 20.0)
-        if t1.get("canceled"):
-            return {"algo_version": algo_version, "winner": None, "trials": trials, "canceled": True, "elapsed_sec": round(time.time() - t_start, 2)}
-        trials.append(t1)
-        if t1.get("ok"):
-            winner = t1
-
-        # Ladder Step 2: if VT q=55 failed VMAF, try VT q=65
-        if winner is None and not t1.get("vmaf_ok"):
-            t2 = _run_trial("vt_h265_10bit", 65, None, "vt_h265_10bit q=65", 45.0)
-            if t2.get("canceled"):
+        # Ladder Steps 1-2: hardware H.265 10-bit (VideoToolbox q=55 -> q=65 on macOS,
+        # NVENC cq=26 -> cq=22 elsewhere). The retry only runs if the first try failed VMAF.
+        hw_steps = auto_hw_ladder(ffmpeg_bin)
+        if hw_steps:
+            p1, q1, l1 = hw_steps[0]
+            t1 = _run_trial(p1, q1, None, l1, 20.0)
+            if t1.get("canceled"):
                 return {"algo_version": algo_version, "winner": None, "trials": trials, "canceled": True, "elapsed_sec": round(time.time() - t_start, 2)}
-            trials.append(t2)
-            if t2.get("ok"):
-                winner = t2
+            trials.append(t1)
+            if t1.get("ok"):
+                winner = t1
+
+            if winner is None and not t1.get("vmaf_ok"):
+                p2, q2, l2 = hw_steps[1]
+                t2 = _run_trial(p2, q2, None, l2, 45.0)
+                if t2.get("canceled"):
+                    return {"algo_version": algo_version, "winner": None, "trials": trials, "canceled": True, "elapsed_sec": round(time.time() - t_start, 2)}
+                trials.append(t2)
+                if t2.get("ok"):
+                    winner = t2
 
         # Ladder Step 3: CPU x265_10bit crf=21 (medium) for grainy/concert or tough sources
         if winner is None:
@@ -2962,13 +3039,17 @@ def process_job(
     cfg: dict,
     job_id: int,
     stop_event: threading.Event,
-    vt_sem: threading.Semaphore | None = None,
+    hw_sem: threading.Semaphore | None = None,
     cpu_sem: threading.Semaphore | None = None,
+    vt_sem: threading.Semaphore | None = None,
 ) -> str:
     """Run encode -> structural checks -> decode check -> VMAF -> review/swap for one job."""
+    if hw_sem is None:
+        hw_sem = vt_sem  # legacy keyword
     enc_cfg = vdcfg.encode_config(cfg)
-    ffmpeg_bin = str(vdcfg.get(cfg, "paths", "ffmpeg", "/opt/homebrew/bin/ffmpeg"))
-    ffprobe_bin = str(vdcfg.get(cfg, "paths", "ffprobe", "/opt/homebrew/bin/ffprobe"))
+    ffmpeg_bin = vdplat.tool_from_config(cfg, "ffmpeg")
+    ffprobe_bin = vdplat.tool_from_config(cfg, "ffprobe")
+    _LAST_FFPROBE[0] = ffprobe_bin
 
     row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if not row:
@@ -3199,11 +3280,11 @@ def process_job(
     active_sem: threading.Semaphore | None = None
     wait_stage = None
     wait_msg = None
-    if eff_preset.startswith("vt_") and vt_sem is not None:
-        active_sem = vt_sem
-        wait_stage = "waiting_vt"
-        wait_msg = "Waiting for VideoToolbox engine…"
-    elif eff_preset in ("x265_10bit", "x264") and cpu_sem is not None:
+    if vdplat.is_hw_preset(eff_preset) and hw_sem is not None:
+        active_sem = hw_sem
+        wait_stage = "waiting_hw"
+        wait_msg = "Waiting for hardware encoder…"
+    elif not vdplat.is_hw_preset(eff_preset) and eff_preset.startswith(("x265", "x264")) and cpu_sem is not None:
         active_sem = cpu_sem
         wait_stage = "waiting_cpu"
         wait_msg = "Waiting for CPU encode slot…"
@@ -3807,17 +3888,16 @@ def purge_all_originals(conn: sqlite3.Connection, dry_run: bool = False) -> dict
     return result
 
 
+_LAST_FFPROBE: list[str | None] = [None]
+
+
 def _refresh_files_row_after_swap(
     conn: sqlite3.Connection, orig_path: Path, target_path: Path, staged_size: int, now: float,
 ) -> dict:
     """Re-probe the swapped-in file with the same probe vd-scan uses and update files."""
-    ffprobe_bin = "/opt/homebrew/bin/ffprobe"
     try:
-        cfg_probe = os.environ.get("VD_FFPROBE")
-        if cfg_probe:
-            ffprobe_bin = cfg_probe
-        elif not os.path.exists(ffprobe_bin):
-            ffprobe_bin = shutil.which("ffprobe") or "ffprobe"
+        cfg_probe = os.environ.get("VD_FFPROBE") or _LAST_FFPROBE[0]
+        ffprobe_bin = vdplat.find_tool("ffprobe", cfg_probe)
         from vd.core import probe_file
         probe = probe_file(ffprobe_bin, str(target_path), timeout=60)
         new_mtime = target_path.stat().st_mtime

@@ -27,6 +27,7 @@ sys.path.insert(0, str(VD_HOME / "lib"))
 from vd.config import load_config, parse_picks, encode_config, auto_queue_config, SUPPORTED_PRESETS, SUPPORTED_X265_TUNES, SUPPORTED_X264_TUNES  # noqa: E402
 from vd import db as vddb  # noqa: E402
 from vd import encode as vdenc  # noqa: E402
+from vd import platform as vdplat  # noqa: E402
 from vd.core import assess_heavy_audio, is_heavy_audio_codec, normalize_lang_code, parse_keep_languages, short_audio_codec_label  # noqa: E402
 
 BULK_LOCK = threading.Lock()
@@ -243,7 +244,7 @@ HTML = r"""<!DOCTYPE html>
   .upnext-box .upnext-body { padding:0 12px 12px; }
   .stage-pill { display:inline-block; padding:2px 9px; border-radius:999px; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.4px; border:1px solid var(--border); background:#21262d; }
   .stage-pill.encoding, .stage-pill.running, .stage-pill.starting { background:rgba(88,166,255,.15); border-color:var(--accent); color:var(--accent); }
-  .stage-pill.waiting_vt, .stage-pill.waiting_cpu { background:rgba(210,153,34,.15); border-color:var(--yellow); color:var(--yellow); }
+  .stage-pill.waiting_hw, .stage-pill.waiting_vt, .stage-pill.waiting_cpu { background:rgba(210,153,34,.15); border-color:var(--yellow); color:var(--yellow); }
   .stage-pill.checking, .stage-pill.checking_vmaf, .stage-pill.checking_decode, .stage-pill.extracting_frames, .stage-pill.vmaf, .stage-pill.swapping { background:rgba(188,140,255,.15); border-color:var(--purple); color:var(--purple); }
   .stage-pill.awaiting_review { background:rgba(210,153,34,.15); border-color:var(--yellow); color:var(--yellow); }
   .stage-pill.completed { background:rgba(63,185,80,.15); border-color:var(--green); color:var(--green); }
@@ -510,6 +511,8 @@ HTML = r"""<!DOCTYPE html>
           <option value="auto">auto (Smart Pre-Analysis)</option>
           <option value="vt_h265_10bit">vt_h265_10bit</option>
           <option value="vt_h264">vt_h264</option>
+          <option value="nvenc_h265_10bit">nvenc_h265_10bit</option>
+          <option value="nvenc_h264">nvenc_h264</option>
           <option value="x265_10bit">x265_10bit</option>
           <option value="x264">x264</option>
         </select>
@@ -564,6 +567,8 @@ HTML = r"""<!DOCTYPE html>
             <option value="auto">auto (Smart Pre-Analysis)</option>
             <option value="vt_h265_10bit">vt_h265_10bit</option>
             <option value="vt_h264">vt_h264</option>
+            <option value="nvenc_h265_10bit">nvenc_h265_10bit</option>
+            <option value="nvenc_h264">nvenc_h264</option>
             <option value="x265_10bit">x265_10bit</option>
             <option value="x264">x264</option>
           </select>
@@ -624,7 +629,7 @@ HTML = r"""<!DOCTYPE html>
 
 <section id="tab-settings" hidden>
   <div class="settings" style="max-width:900px">
-    <label title="Folders the scanner walks for video files. Each path must exist on this Mac (NFS mounts are fine). One folder per line.">Media roots (one per line)</label>
+    <label title="Folders the scanner walks for video files. Each path must exist on this host (NFS mounts are fine). One folder per line.">Media roots (one per line)</label>
     <textarea id="cfg-roots"></textarea>
     <label title="Folders the scanner skips. A bare name matches any folder with that name; a path containing / is relative to a root or absolute. Hidden folders (starting with .) are always skipped. One per line.">Ignore folders</label>
     <textarea id="cfg-ignore"></textarea>
@@ -639,17 +644,21 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <h3>Encoding Settings <span class="chip" id="cfg-algo-badge" style="font-weight:400;margin-left:8px"></span></h3>
     <div class="row">
-      <div><label title="Encoder used for new jobs. auto runs a short sample pre-analysis and picks a preset. vt_* uses Apple VideoToolbox hardware; x265 and x264 use the CPU.">Default preset</label>
+      <div><label title="Encoder used for new jobs. auto runs a short sample pre-analysis and picks a preset. vt_* uses Apple VideoToolbox and nvenc_* uses NVIDIA NVENC hardware; x265 and x264 use the CPU. Only presets detected on this host are listed.">Default preset</label>
         <select id="cfg-enc-preset">
           <option value="auto">auto (Smart Pre-Analysis)</option>
           <option value="vt_h265_10bit">vt_h265_10bit (VideoToolbox 10-bit HEVC)</option>
           <option value="vt_h264">vt_h264 (VideoToolbox H.264)</option>
+          <option value="nvenc_h265_10bit">nvenc_h265_10bit (NVENC 10-bit HEVC)</option>
+          <option value="nvenc_h264">nvenc_h264 (NVENC H.264)</option>
           <option value="x265_10bit">x265_10bit (CPU x265 10-bit)</option>
           <option value="x264">x264 (CPU libx264)</option>
         </select>
       </div>
       <div><label title="VideoToolbox HEVC quality, 1 to 100. Higher keeps more detail and usually makes a larger file.">VT H.265 quality (-q:v)</label><input id="cfg-enc-vt265q" type="number" min="1" max="100" step="1"></div>
       <div><label title="VideoToolbox H.264 quality, 1 to 100. Higher keeps more detail and usually makes a larger file.">VT H.264 quality (-q:v)</label><input id="cfg-enc-vt264q" type="number" min="1" max="100" step="1"></div>
+      <div><label title="NVIDIA NVENC HEVC constant quality, 1 to 51. Lower is higher quality and a larger file.">NVENC H.265 CQ (-cq)</label><input id="cfg-enc-nv265cq" type="number" min="1" max="51" step="1"></div>
+      <div><label title="NVIDIA NVENC H.264 constant quality, 1 to 51. Lower is higher quality and a larger file.">NVENC H.264 CQ (-cq)</label><input id="cfg-enc-nv264cq" type="number" min="1" max="51" step="1"></div>
       <div><label title="x265 constant rate factor. Lower is higher quality and a larger file. Typical range is about 18 to 24.">x265 CRF</label><input id="cfg-enc-crf" type="number" min="10" max="35" step="1"></div>
       <div><label title="x265 speed versus compression. Slower presets spend more CPU time and usually compress better at the same quality.">x265 preset</label><input id="cfg-enc-xpreset" type="text"></div>
       <div><label title="Optional x265 tuning. grain preserves film grain, animation favors cartoons. Leave blank for the default.">x265 tune</label>
@@ -697,14 +706,14 @@ HTML = r"""<!DOCTYPE html>
       <div><label title="Length of each VMAF sample window, in seconds.">VMAF sample sec</label><input id="cfg-enc-vsec" type="number" min="2" max="60" step="1"></div>
     </div>
     <div class="row">
-      <div style="flex:2"><label title="Local folder where encodes are written before review or swap. Keep this on the Mac's own disk, not on NFS.">Staging directory</label><input id="cfg-enc-sdir" type="text"></div>
+      <div style="flex:2"><label title="Local folder where encodes are written before review or swap. Keep this on this host's local disk, not on NFS.">Staging directory</label><input id="cfg-enc-sdir" type="text"></div>
       <div><label title="Maximum disk space, in GB, that staged encodes may use. New jobs wait if staging would exceed this cap.">Staging cap (GB)</label><input id="cfg-enc-scap" type="number" min="10" step="10"></div>
       <div><label title="Stop starting new encodes if free space on the staging disk falls below this many GB.">Min free SSD (GB)</label><input id="cfg-enc-mfree" type="number" min="5" step="5"></div>
       <div><label title="If an encode makes no progress for this many seconds, it is treated as stalled and stopped.">Stall timeout (sec)</label><input id="cfg-enc-stall" type="number" min="60" step="30"></div>
     </div>
     <div class="row">
       <div><label title="How many jobs vd-encode may work on at once, from 1 to 4. Analysis, checks, and VMAF can overlap while only one hardware encode runs.">Max concurrent jobs (pipelined)</label><input id="cfg-enc-maxworkers" type="number" min="1" max="4" step="1"></div>
-      <div><label title="How many VideoToolbox hardware encodes may run at the same time, from 1 to 4. This Mac has one media engine, so 1 is the usual choice.">Max VideoToolbox encodes (Apple Silicon typically has 1–2 engines)</label><input id="cfg-enc-maxvt" type="number" min="1" max="4" step="1"></div>
+      <div><label title="How many hardware encodes (VideoToolbox, NVENC, ...) may run at the same time, from 1 to 4. 1 is the usual choice; raise it only if your hardware encoder has spare capacity.">Max hardware encodes (VideoToolbox/NVENC)</label><input id="cfg-enc-maxhw" type="number" min="1" max="4" step="1"></div>
       <div><label title="How many software x265 or x264 encodes may run at the same time, from 1 to 4.">Max CPU encodes (x265/x264)</label><input id="cfg-enc-maxcpu" type="number" min="1" max="4" step="1"></div>
     </div>
     <h3>Audio &amp; Language Policy</h3>
@@ -742,7 +751,7 @@ HTML = r"""<!DOCTYPE html>
       <div><label title="Target bitrate, in kbps, when a heavy stereo track is re-encoded to AAC.">Stereo AAC (kbps)</label><input id="cfg-aud-stereokbps" type="number" min="96" max="320" step="16"></div>
       <div><label title="Target bitrate, in kbps, when a heavy surround (5.1) track is re-encoded to AAC.">5.1 AAC (kbps)</label><input id="cfg-aud-surrkbps" type="number" min="192" max="640" step="32"></div>
     </div>
-    <p class="muted" style="margin:2px 0 8px;font-size:12px">Normal AAC/MP3/Opus tracks are always copied untouched; only PCM/FLAC/DTS/TrueHD or tracks above the threshold are transcoded (using Apple AudioToolbox AAC when available).</p>
+    <p class="muted" style="margin:2px 0 8px;font-size:12px">Normal AAC/MP3/Opus tracks are always copied untouched; only PCM/FLAC/DTS/TrueHD or tracks above the threshold are transcoded (using Apple AudioToolbox AAC when available, otherwise ffmpeg's AAC encoder).</p>
     <h3>Auto-Queue (Rolling Buffer)</h3>
     <p class="muted" style="margin:2px 0 8px;font-size:12px">When enabled, the always-on vd-encode daemon continuously keeps the encode queue topped up to the queue watermark from the files table (updated by vd-scan) while it is running and not paused. It picks clean candidates: forecasted potential savings above the minimum %, no Heavy Audio or extra audio tracks, a writable folder, not HDR/Dolby Vision, settled, and never previously failed, rejected, or done. It holds off while too many jobs await review or workspace free space is low. Off by default; use Preview to see what it would pick.</p>
     <div class="row">
@@ -1105,12 +1114,14 @@ async function loadSettings(){
     $("cfg-interval").value = c.scan.interval_hours;
     $("cfg-purge").value = c.scan.purge_deleted_days ?? 30;
     const en = c.encode || {};
-    $("cfg-enc-preset").value = en.default_preset || "vt_h265_10bit";
+    setPresetValue("cfg-enc-preset", en.default_preset || HOST.default_preset);
     const st = c.stamps || {};
     const ab = $("cfg-algo-badge");
     if (ab) ab.textContent = "Algo v" + (en.algo_version || st.algo_version || 1) + " · " + (st.current || 0) + " stamped (" + (st.encoded || 0) + " encoded, " + (st.optimal || 0) + " optimal)";
     $("cfg-enc-vt265q").value = en.vt_h265_q ?? 65;
     $("cfg-enc-vt264q").value = en.vt_h264_q ?? 65;
+    $("cfg-enc-nv265cq").value = en.nvenc_hevc_cq ?? 24;
+    $("cfg-enc-nv264cq").value = en.nvenc_h264_cq ?? 22;
     $("cfg-enc-crf").value = en.x265_crf ?? 19;
     $("cfg-enc-xpreset").value = en.x265_preset || "slow";
     $("cfg-enc-tune").value = en.x265_tune || "";
@@ -1131,7 +1142,7 @@ async function loadSettings(){
     $("cfg-enc-mfree").value = en.min_free_gb ?? 50;
     $("cfg-enc-stall").value = en.stall_timeout_sec ?? 600;
     $("cfg-enc-maxworkers").value = en.max_workers ?? 2;
-    $("cfg-enc-maxvt").value = en.max_vt_encodes ?? 1;
+    $("cfg-enc-maxhw").value = en.max_hw_encodes ?? en.max_vt_encodes ?? 1;
     $("cfg-enc-maxcpu").value = en.max_cpu_encodes ?? 1;
     $("cfg-aud-sd").value = en.audio_warn_pct_sd ?? 25;
     $("cfg-aud-720").value = en.audio_warn_pct_720 ?? 20;
@@ -1273,6 +1284,8 @@ function renderEncodeStatus(st){
   if (t.cpu_temp != null) thermParts.push("CPU " + t.cpu_temp.toFixed(0) + "°C");
   if (t.gpu_temp != null) thermParts.push("GPU " + t.gpu_temp.toFixed(0) + "°C");
   if (t.battery_pct != null) thermParts.push("Batt " + t.battery_pct + "%");
+  if (t.power_kind === "gpu" && t.gpu_watts != null) thermParts.unshift("GPU draw");
+  const powerLabel = t.power_source ? t.power_source : (t.external_connected ? 'AC Power' : (t.external_connected === false || t.battery_pct != null ? 'Battery' : 'AC'));
 
   $("enc-kpis").innerHTML =
     '<div class="enc-card"><div class="label"><span>Cumulative Saved</span><span class="muted">'+(k.cumulative_count||0)+' swapped</span></div>'
@@ -1285,18 +1298,18 @@ function renderEncodeStatus(st){
       + '<div class="big '+(sg.capped ? "red" : "accent")+'">'+fmtBytes(sg.used_bytes || 0)+'</div>'
       + '<div class="pbar '+(usedPct > 85 || sg.capped ? "warn" : "")+'"><div style="width:'+usedPct.toFixed(1)+'%"></div></div>'
       + '<div class="sub">'+fmtBytes(sg.free_bytes || 0)+' free on local SSD'+(sg.capped ? ' · '+esc(sg.reason) : '')+'</div></div>'
-    + '<div class="enc-card"><div class="label"><span>System Power</span><span class="muted">'+(t.external_connected ? 'AC Power' : 'Battery')+'</span></div>'
+    + '<div class="enc-card"><div class="label"><span>System Power</span><span class="muted">'+powerLabel+'</span></div>'
       + '<div class="big purple">'+wattsStr+'</div>'
-      + '<div class="sub">'+(thermParts.join(" · ") || "AppleSmartBattery")+'</div></div>';
+      + '<div class="sub">'+(thermParts.join(" · ") || "No telemetry available")+'</div></div>';
 
   const activeJobs = st.active_jobs || [];
   const wc = st.worker_config || {};
   const maxW = wc.max_workers || 2;
-  const maxVt = wc.max_vt_encodes || 1;
+  const maxHw = wc.max_hw_encodes || wc.max_vt_encodes || 1;
   const maxCpu = wc.max_cpu_encodes || 1;
 
   const pcChip = $("enc-pipe-chip");
-  if (pcChip) pcChip.textContent = maxW + " slot" + (maxW === 1 ? "" : "s") + " · " + maxVt + " VT · " + maxCpu + " CPU";
+  if (pcChip) pcChip.textContent = maxW + " slot" + (maxW === 1 ? "" : "s") + " · " + maxHw + " HW · " + maxCpu + " CPU";
 
   const wPaused = !!st.worker_paused;
   const ds = st.daemon_state || {};
@@ -1312,7 +1325,7 @@ function renderEncodeStatus(st){
   } else if (w.running) {
     wt.textContent = activeJobs.length > 0 ? ("Active Workers (" + activeJobs.length + " / " + maxW + ")") : "Listening (queue empty)";
   } else {
-    wt.textContent = "Daemon offline (start com.millerfamily.vd-encode)";
+    wt.textContent = "Daemon offline (start the vd-encode daemon)";
   }
 
   const listEl = $("enc-active-list");
@@ -1772,6 +1785,30 @@ $("fm-toggle").onclick = () => { ENC.abShowBefore = !ENC.abShowBefore; syncFrame
 
 
 let RQ = { id: null };
+const HOST = /*VD_HOST*/{"presets": null, "default_preset": "auto"};
+function setPresetValue(id, p){
+  const sel = $(id);
+  if (p && !Array.from(sel.options).some(o => o.value === p)) {
+    const o = document.createElement("option");
+    o.value = p; o.textContent = p + " (not detected on this host)";
+    sel.appendChild(o);
+  }
+  sel.value = p;
+}
+(function applyHostPresets(){
+  if (!HOST.presets) return;
+  const avail = new Set(HOST.presets);
+  ["cfg-enc-preset", "rq-preset", "am-preset"].forEach(id => {
+    const sel = $(id);
+    if (!sel) return;
+    Array.from(sel.options).forEach(o => { if (!avail.has(o.value)) o.remove(); });
+  });
+  [["cfg-enc-vt265q", "vt_h265_10bit"], ["cfg-enc-vt264q", "vt_h264"],
+   ["cfg-enc-nv265cq", "nvenc_h265_10bit"], ["cfg-enc-nv264cq", "nvenc_h264"]].forEach(([id, p]) => {
+    const el = $(id);
+    if (el && !avail.has(p)) el.parentElement.style.display = "none";
+  });
+})();
 function requeueTuneOptions(preset){
   if (preset === "x264") return [["", "(none)"], ["film", "film"], ["animation", "animation"], ["grain", "grain"], ["fastdecode", "fastdecode"]];
   if (preset === "x265_10bit") return [["", "(none)"], ["grain", "grain"], ["animation", "animation"]];
@@ -1784,9 +1821,9 @@ function fillRequeueTunes(preset, selected){
 }
 function openRequeueModal(id, preset, tune){
   RQ.id = id;
-  const p = preset || "vt_h265_10bit";
+  const p = preset || HOST.default_preset;
   $("rq-title").textContent = "Re-queue job #" + id;
-  $("rq-preset").value = p;
+  setPresetValue("rq-preset", p);
   fillRequeueTunes(p, tune || "");
   $("requeue-modal").hidden = false;
 }
@@ -1909,7 +1946,7 @@ async function openAudioModal(opts){
   $("am-error").hidden = true;
   $("am-body").hidden = true;
   const initPreset = opts.preset || "auto";
-  $("am-preset").value = initPreset;
+  setPresetValue("am-preset", initPreset);
   fillAudioModalTunes(initPreset, opts.tune || "");
   $("audio-modal").hidden = false;
   try {
@@ -2127,6 +2164,8 @@ $("cfg-save").onclick = async () => {
       default_preset: $("cfg-enc-preset").value,
       vt_h265_q: Number($("cfg-enc-vt265q").value),
       vt_h264_q: Number($("cfg-enc-vt264q").value),
+      ...(HOST.presets && HOST.presets.includes("nvenc_h265_10bit") ? { nvenc_hevc_cq: Number($("cfg-enc-nv265cq").value) } : {}),
+      ...(HOST.presets && HOST.presets.includes("nvenc_h264") ? { nvenc_h264_cq: Number($("cfg-enc-nv264cq").value) } : {}),
       x265_crf: Number($("cfg-enc-crf").value),
       x265_preset: $("cfg-enc-xpreset").value.trim(),
       x265_tune: $("cfg-enc-tune").value,
@@ -2146,7 +2185,7 @@ $("cfg-save").onclick = async () => {
       min_free_gb: Number($("cfg-enc-mfree").value),
       stall_timeout_sec: Number($("cfg-enc-stall").value),
       max_workers: Number($("cfg-enc-maxworkers").value),
-      max_vt_encodes: Number($("cfg-enc-maxvt").value),
+      max_hw_encodes: Number($("cfg-enc-maxhw").value),
       max_cpu_encodes: Number($("cfg-enc-maxcpu").value),
       audio_warn_pct_sd: Number($("cfg-aud-sd").value),
       audio_warn_pct_720: Number($("cfg-aud-720").value),
@@ -2315,7 +2354,7 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         try:
             if parsed.path in ("/", "/index.html"):
-                self._send(200, HTML, "text/html; charset=utf-8")
+                self._send(200, render_html(self._cfg()), "text/html; charset=utf-8")
             elif parsed.path in ("/favicon.svg", "/favicon.ico"):
                 self._send(200, FAVICON_SVG, "image/svg+xml")
             elif parsed.path == "/api/status":
@@ -2729,8 +2768,8 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(path):
             raise ApiError(404, "media file not found on disk")
 
-        ffprobe_bin = str(cfg.get("paths", {}).get("ffprobe") or "/opt/homebrew/bin/ffprobe")
-        ffmpeg_bin = str(cfg.get("paths", {}).get("ffmpeg") or "/opt/homebrew/bin/ffmpeg")
+        ffprobe_bin = vdplat.tool_from_config(cfg, "ffprobe")
+        ffmpeg_bin = vdplat.tool_from_config(cfg, "ffmpeg")
         probe = vdenc.probe_media(ffprobe_bin, path)
         aac_encoder = vdenc.detect_aac_encoder(ffmpeg_bin)
         duration = float(probe.get("duration") or 0.0)
@@ -2957,7 +2996,8 @@ class Handler(BaseHTTPRequestHandler):
             "active_job": active_jobs[0] if active_jobs else None,
             "worker_config": {
                 "max_workers": enc_cfg["max_workers"],
-                "max_vt_encodes": enc_cfg["max_vt_encodes"],
+                "max_hw_encodes": enc_cfg["max_hw_encodes"],
+                "max_vt_encodes": enc_cfg["max_hw_encodes"],
                 "max_cpu_encodes": enc_cfg["max_cpu_encodes"],
             },
             "telemetry": telemetry,
@@ -3100,7 +3140,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_job_preview_clip(self, job_id: int, body: dict):
         cfg = self._cfg()
         enc_cfg = encode_config(cfg)
-        ffmpeg_bin = str(cfg.get("paths", {}).get("ffmpeg") or "/opt/homebrew/bin/ffmpeg")
+        ffmpeg_bin = vdplat.tool_from_config(cfg, "ffmpeg")
         c = self._conn()
         row = c.execute("SELECT path, staged_path, worst_ts, checks_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
         c.close()
@@ -3318,7 +3358,7 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True, "daemon_online": True, "paused": False,
                     "message": "Resumed: vd-encode daemon is online and will pick up queued jobs"}
         return {"ok": True, "daemon_online": False, "paused": False,
-                "message": "Pause cleared, but the vd-encode daemon is offline (start com.millerfamily.vd-encode)"}
+                "message": "Pause cleared, but the vd-encode daemon is offline (start the vd-encode daemon)"}
 
     def api_encode_stop(self):
         # Stop = persist the pause flag. The vd-encode daemon sees it within ~1s,
@@ -3558,7 +3598,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, "invalid preset: " + preset)
                     tune = str(body.get("tune") or "").strip()
                     allowed_tunes = SUPPORTED_X264_TUNES if preset == "x264" else SUPPORTED_X265_TUNES
-                    if preset in ("auto", "vt_h265_10bit", "vt_h264"):
+                    if preset == "auto" or vdplat.is_hw_preset(preset):
                         tune = ""
                     elif tune not in allowed_tunes:
                         raise ApiError(400, "invalid tune: " + tune)
@@ -3702,7 +3742,7 @@ class Handler(BaseHTTPRequestHandler):
             "encode": encode_config(cfg),
             "auto_queue": auto_queue_config(cfg),
             "stamps": stamps_info,
-            "note": "The nightly launchd scan is scheduled separately (daily at 03:00); interval_hours is stored but does not change that schedule.",
+            "note": "The daily scan is scheduled separately by the host's service manager (launchd or a systemd timer); interval_hours is stored but does not change that schedule.",
         }
 
     def api_config_post(self, body):
@@ -3832,6 +3872,8 @@ class Handler(BaseHTTPRequestHandler):
             ("algo_version", 1, 1000, int),
             ("vt_h265_q", 1, 100, int),
             ("vt_h264_q", 1, 100, int),
+            ("nvenc_hevc_cq", 1, 51, int),
+            ("nvenc_h264_cq", 1, 51, int),
             ("x265_crf", 10, 35, int),
             ("x264_crf", 10, 35, int),
             ("min_save_pct", 0.0, 95.0, float),
@@ -3845,6 +3887,7 @@ class Handler(BaseHTTPRequestHandler):
             ("min_free_gb", 5, 10000, int),
             ("stall_timeout_sec", 60, 86400, int),
             ("max_workers", 1, 4, int),
+            ("max_hw_encodes", 1, 4, int),
             ("max_vt_encodes", 1, 4, int),
             ("max_cpu_encodes", 1, 4, int),
             ("audio_warn_pct_sd", 5, 80, int),
@@ -3863,6 +3906,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not lo <= v <= hi:
                     raise ApiError(400, f"{key} must be between {lo} and {hi}")
                 updates["encode"][key] = v
+        eu = updates["encode"]
+        if "max_hw_encodes" in eu or "max_vt_encodes" in eu:
+            hw = eu.pop("max_hw_encodes") if "max_hw_encodes" in eu else eu["max_vt_encodes"]
+            eu.pop("max_vt_encodes", None)
+            eu["max_hw_encodes"] = hw
+            # Keep a legacy max_vt_encodes key in sync so the file stays consistent.
+            if "max_vt_encodes" in (self._cfg().get("encode", {}) or {}):
+                eu["max_vt_encodes"] = hw
 
         if any(k in updates["encode"] for k in ("vmaf_auto_mean", "vmaf_auto_p5", "vmaf_min_mean", "vmaf_min_p5", "auto_approve_enabled")):
             current = encode_config(self._cfg())
@@ -4010,11 +4061,21 @@ def update_toml_text(text: str, updates: dict[str, dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_html(cfg: dict) -> str:
+    """Inject this host's detected presets into the dashboard page."""
+    ffmpeg_bin = vdplat.tool_from_config(cfg, "ffmpeg")
+    caps = vdplat.detect_capabilities(ffmpeg_bin)
+    host = {"presets": None, "default_preset": vdplat.host_default_preset(cfg), "os": caps["os"]}
+    if not vdplat.probe_failed(ffmpeg_bin):
+        host["presets"] = vdplat.available_presets(caps)
+    return HTML.replace('/*VD_HOST*/{"presets": null, "default_preset": "auto"}', json.dumps(host), 1)
+
+
 def daemon_display_state(running: bool, paused: bool, w: dict, active_count: int) -> dict:
     """Summarize the always-on vd-encode daemon for the Encoding tab banner."""
     if not running:
         return {"key": "offline", "stage": "offline",
-                "label": "Daemon offline (start com.millerfamily.vd-encode)"}
+                "label": "Daemon offline (start the vd-encode daemon)"}
     if paused:
         return {"key": "paused", "stage": "paused",
                 "label": "Paused (stopped by user — click Start to resume)"}
@@ -4072,6 +4133,7 @@ def main():
     # Ensure additive migrations (jobs.priority, skips.kind, scan_status) exist.
     vddb.connect(db_path).close()
 
+    vdenc._LAST_FFPROBE[0] = vdplat.tool_from_config(cfg, "ffprobe")
     Handler.db_path = db_path
     Handler.config_path = args.config
 

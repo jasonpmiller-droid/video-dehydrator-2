@@ -5,6 +5,7 @@
 db = "/Users/<USER>/vd/vd.db"          # keep on local disk, not NFS
 ffmpeg = "/opt/homebrew/bin/ffmpeg"    # must include libvmaf
 ffprobe = "/opt/homebrew/bin/ffprobe"
+# If a path above is missing, <repo>/tools/<name> and then PATH are searched.
 handbrake = ""                         # legacy, unused
 
 [web]
@@ -20,7 +21,7 @@ roots = [
 ]
 # Stop after N bloated/shrink files per root (0 = no limit)
 limit = 0
-# Stored only; the scheduled scan time is set in the scan LaunchDaemon.
+# Stored only; the scheduled scan time is set in the scan LaunchDaemon or systemd timer.
 interval_hours = 6
 # Folders the scanner prunes. A bare name matches any folder with that name;
 # an entry containing "/" is relative to a root, or absolute.
@@ -47,10 +48,12 @@ budget_hevc_gibph = 3.0
 # Algorithm generation used for stamps and output metadata
 algo_version = 1
 
-# auto | vt_h265_10bit | vt_h264 | x265_10bit | x264
+# auto | vt_h265_10bit | vt_h264 | nvenc_h265_10bit | nvenc_h264 | x265_10bit | x264
 default_preset = "auto"
 vt_h265_q = 65
 vt_h264_q = 65
+nvenc_hevc_cq = 24      # NVIDIA NVENC constant quality (lower = higher quality)
+nvenc_h264_cq = 22
 x265_crf = 19
 x265_preset = "slow"
 x265_tune = ""          # "", grain, animation
@@ -76,7 +79,7 @@ stall_timeout_sec = 600
 
 # Worker pool (1-4 each; restart the encode daemon after changing)
 max_workers = 2
-max_vt_encodes = 1
+max_hw_encodes = 1      # VideoToolbox/NVENC; legacy max_vt_encodes is also accepted
 max_cpu_encodes = 1
 
 # Heavy Audio badge thresholds: audio share of the file, by resolution
