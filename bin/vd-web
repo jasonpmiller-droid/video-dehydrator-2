@@ -112,7 +112,8 @@ HTML = r"""<!DOCTYPE html>
   :root { --bg:#0d1117; --card:#161b22; --border:#30363d; --text:#c9d1d9; --muted:#8b949e;
           --accent:#58a6ff; --green:#3fb950; --yellow:#d29922; --red:#f85149; --purple:#bc8cff; }
   * { box-sizing:border-box; }
-  body { background:var(--bg); color:var(--text); margin:0; padding:18px 22px 40px;
+  [hidden] { display:none !important; }
+  body { background:var(--bg); color:var(--text); margin:0; padding:18px 22px 84px;
          font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif; }
   h1 { font-size:20px; margin:0; }
   h2 { font-size:14px; color:var(--muted); margin:22px 0 8px; text-transform:uppercase; letter-spacing:.5px; }
@@ -121,6 +122,70 @@ HTML = r"""<!DOCTYPE html>
   .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
   .spacer { flex:1; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; }
+  #summary {
+    position: sticky; top: 0; z-index: 60;
+    grid-template-columns: repeat(8, minmax(0, 1fr)) minmax(190px, 1.5fr);
+    gap: 8px;
+    margin: 0 -22px 14px; padding: 8px 22px 10px;
+    background: rgba(13,17,23,.94);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
+    box-shadow: 0 6px 16px rgba(0,0,0,.35);
+  }
+  #summary .card { padding: 7px 10px; min-width: 0; }
+  #summary .card .value { font-size: 19px; margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  @media (max-width: 1280px) { #summary { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); } }
+  .wk-card { cursor: pointer; display: flex; flex-direction: column; justify-content: center; gap: 5px; }
+  .wk-card:hover { border-color: var(--accent); }
+  .wk-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .wk-top { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; white-space: nowrap; }
+  .wk-top .label { margin-right: auto; }
+  .wk-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; display: inline-block; }
+  .wk-dot.run { background: var(--green); box-shadow: 0 0 6px rgba(63,185,80,.7); }
+  .wk-dot.paused { background: var(--yellow); }
+  .wk-dot.idle { background: var(--muted); }
+  .wk-dot.offline { background: var(--red); opacity: .8; }
+  .wk-state.run { color: var(--green); }
+  .wk-state.paused { color: var(--yellow); }
+  .wk-state.idle { color: var(--muted); }
+  .wk-state.offline { color: var(--red); }
+  .wk-slots { display: flex; gap: 5px; min-width: 0; }
+  .wk-slots.compact { flex-wrap: wrap; gap: 3px 8px; align-items: center; }
+  .wk-slot { flex: 1 1 0; min-width: 0; position: relative; height: 16px; border-radius: 4px; background: #21262d;
+             border: 1px solid var(--border); overflow: hidden; font-size: 10px; line-height: 14px; font-weight: 600; }
+  .wk-slot .fill { position: absolute; left: 0; top: 0; bottom: 0; background: rgba(63,185,80,.45); transition: width .4s ease; }
+  .wk-slot.cpu .fill { background: rgba(88,166,255,.45); }
+  .wk-slot.wait .fill { background: rgba(210,153,34,.35); }
+  .wk-slot.vmaf .fill { background: rgba(188,140,255,.40); }
+  .wk-slot.idle { border-style: dashed; }
+  .wk-slot .txt { position: relative; display: block; text-align: center; white-space: nowrap; overflow: hidden; color: var(--text); }
+  .wk-slot.hw .txt { color: var(--green); } .wk-slot.cpu .txt { color: var(--accent); }
+  .wk-slot.wait .txt { color: var(--yellow); } .wk-slot.vmaf .txt { color: var(--purple); }
+  .wk-slot.idle .txt { color: var(--muted); font-weight: 500; }
+  .wk-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+  .wk-chip .wk-dot { width: 8px; height: 8px; }
+  .wk-chip.hw { color: var(--green); } .wk-chip.hw .wk-dot { background: var(--green); }
+  .wk-chip.cpu { color: var(--accent); } .wk-chip.cpu .wk-dot { background: var(--accent); }
+  .wk-chip.wait { color: var(--yellow); } .wk-chip.wait .wk-dot { background: var(--yellow); }
+  .wk-chip.vmaf { color: var(--purple); } .wk-chip.vmaf .wk-dot { background: var(--purple); }
+  .wk-chip.idle { color: var(--muted); } .wk-chip.idle .wk-dot { background: transparent; border: 1px solid var(--muted); }
+  footer#appfooter {
+    position: fixed; bottom: 0; left: 0; right: 0; z-index: 80;
+    display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: nowrap;
+    padding: 4px 22px; min-height: 52px;
+    background: rgba(22,27,34,.97);
+    backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border-top: 1px solid var(--border);
+    box-shadow: 0 -6px 16px rgba(0,0,0,.35);
+  }
+  footer#appfooter nav { margin: 0; border-bottom: none; }
+  footer#appfooter nav button { border-bottom: none; border-top: 2px solid transparent; padding: 10px 14px; }
+  footer#appfooter nav button.active { border-top-color: var(--accent); }
+  footer#appfooter nav { flex: none; flex-wrap: nowrap; }
+  .footer-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: nowrap; margin-left: auto; min-width: 0; }
+  .footer-actions .btn { flex: none; white-space: nowrap; }
+  .footer-actions .muted { font-size: 12px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 760px) { footer#appfooter { flex-wrap: wrap; } .footer-actions .muted { display: none; } }
   .card { background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px; }
   .card .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.5px; }
   .card .value { font-size:22px; font-weight:600; margin-top:2px; }
@@ -174,29 +239,14 @@ HTML = r"""<!DOCTYPE html>
   .pill.run { border-color:var(--green); color:var(--green); }
   .note { background:rgba(210,153,34,.08); border:1px solid rgba(210,153,34,.4); border-radius:8px;
           padding:8px 12px; margin-bottom:10px; }
-  #toast { position:fixed; right:18px; bottom:18px; background:#21262d; border:1px solid var(--border);
+  #toast { position:fixed; right:18px; bottom:72px; background:#21262d; border:1px solid var(--border);
            border-radius:8px; padding:10px 14px; display:none; max-width:480px; z-index:1400; }
   #toast.err { border-color:var(--red); }
   .settings label { display:block; margin:10px 0 4px; color:var(--muted); font-size:12px; text-transform:uppercase; }
   .settings label[title], .settings button[title], .maint-grid button[title] {
     cursor: help;
   }
-  .settings-save-bar {
-    position: sticky;
-    bottom: 0;
-    z-index: 20;
-    background: rgba(13,17,23,.94);
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-    border-top: 1px solid var(--border);
-    padding: 12px 16px;
-    margin: 18px 0 0;
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    flex-wrap: wrap;
-    border-radius: 8px 8px 0 0;
-  }
+  /* Settings save controls now live in the fixed footer (#footer-settings). */
   .settings-save-bar .muted { font-size: 12px; }
   .settings label[title] {
     width: fit-content;
@@ -227,6 +277,7 @@ HTML = r"""<!DOCTYPE html>
   .actions button { margin-right:3px; }
   a { color:var(--accent); text-decoration:none; cursor:pointer; }
   .banner { border-radius:8px; padding:10px 14px; margin-bottom:12px; display:flex; gap:12px; align-items:flex-start; flex-wrap:wrap; }
+  .banner[hidden] { display:none !important; }
   .banner.err { background:rgba(248,81,73,.12); border:1px solid var(--red); }
   .banner .detail { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; white-space:pre-wrap; word-break:break-word; color:var(--text); margin-top:4px; }
   .badge.deleted { background:rgba(248,81,73,.18); color:var(--red); }
@@ -335,13 +386,6 @@ HTML = r"""<!DOCTYPE html>
 
 <div class="grid" id="summary"></div>
 
-<nav id="tabs">
-  <button data-tab="candidates" class="active">Candidates</button>
-  <button data-tab="folders">Folders / shows</button>
-  <button data-tab="encoding">Encoding<span class="tab-badge" id="enc-badge" hidden>0</span></button>
-  <button data-tab="history">History</button>
-  <button data-tab="settings">Settings</button>
-</nav>
 
 <section id="tab-candidates">
   <div class="toolbar">
@@ -470,9 +514,6 @@ HTML = r"""<!DOCTYPE html>
     <span class="chip" id="enc-algo-badge" style="display:none"></span>
     <span class="spacer" style="flex:1"></span>
     <span class="muted" id="hist-originals-note"></span>
-    <button class="btn small danger" id="purge-failed">Purge failed</button>
-    <button class="btn small danger" id="purge-completed">Purge completed</button>
-    <button class="btn small danger" id="purge-originals">Purge .vd-originals</button>
   </div>
   <div class="tablewrap"><table id="enc-history">
     <thead><tr><th>When</th><th>State</th><th>File &amp; Preset</th><th class="num">Size / Savings</th><th>VMAF</th><th>Finished / Notes</th><th>Actions</th></tr></thead>
@@ -823,12 +864,27 @@ HTML = r"""<!DOCTYPE html>
     <thead><tr><th>Path</th><th>Kind</th><th>Skipped</th><th></th></tr></thead>
     <tbody></tbody>
   </table></div>
-  <div class="settings-save-bar">
-    <button class="btn primary" id="cfg-save" title="Write these settings to config.toml. The previous file is kept as config.toml.bak. Budget changes apply on the next scan.">Save settings</button>
+</section>
+
+<footer id="appfooter">
+  <nav id="tabs">
+    <button data-tab="candidates" class="active">Candidates</button>
+    <button data-tab="folders">Folders / shows</button>
+    <button data-tab="encoding">Encoding<span class="tab-badge" id="enc-badge" hidden>0</span></button>
+    <button data-tab="history">History</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+  <div class="footer-actions settings-save-bar" id="footer-settings" hidden>
     <span class="muted">Budget changes apply on the next scan. The previous config is kept as config.toml.bak.</span>
     <span class="muted" id="cfg-note"></span>
+    <button class="btn primary" id="cfg-save" title="Write these settings to config.toml. The previous file is kept as config.toml.bak. Budget changes apply on the next scan.">Save settings</button>
   </div>
-</section>
+  <div class="footer-actions" id="footer-encoding" hidden>
+    <button class="btn small danger" id="purge-failed">Purge failed</button>
+    <button class="btn small danger" id="purge-completed">Purge completed</button>
+    <button class="btn small danger" id="purge-originals">Purge .vd-originals</button>
+  </div>
+</footer>
 
 
 <div class="modal-bg" id="confirm-modal" hidden>
@@ -918,6 +974,81 @@ async function act(path, body){
   catch(e) { toast(e.message, true); }
 }
 
+let LAST_ENC_STATUS = null;
+let ENC_STATUS_FAILED = false;
+
+function wkIsHw(preset){ return /^(vt_|nvenc_|vaapi_|qsv_)/.test(String(preset || "")); }
+
+function wkSlotInfo(j){
+  const stage = String(j.stage || j.state || "running");
+  const pct = Math.max(0, Math.min(100, Number(j.progress_pct || 0)));
+  const hw = wkIsHw(j.preset);
+  let kind = hw ? "hw" : "cpu";
+  let label = (hw ? "HW " : "CPU ") + Math.round(pct) + "%";
+  let chip = Math.round(pct) + "%";
+  if (["waiting_cpu", "waiting_hw", "waiting_vt"].includes(stage)) { kind = "wait"; label = "WAIT"; chip = "WAIT"; }
+  else if (["checking", "checking_vmaf", "checking_decode", "validating", "extracting_frames", "vmaf"].includes(stage)) { kind = "vmaf"; label = "VMAF"; chip = "VMAF"; }
+  else if (stage === "analyzing") { label = "ANLZ " + Math.round(pct) + "%"; }
+  else if (stage === "swapping") { label = "SWAP"; chip = "SWAP"; }
+  const name = j.src_path || j.path || j.name || ("Job #" + j.id);
+  const tip = [name, "Preset: " + (j.preset || "auto") + (j.tune ? " / " + j.tune : ""),
+    "Stage: " + stage.replace(/_/g, " ") + " · " + pct.toFixed(1) + "%",
+    (j.speed != null ? "Speed: " + Number(j.speed).toFixed(2) + "x" : "") + (j.speed != null && j.fps != null ? " · " : "") + (j.fps != null ? Number(j.fps).toFixed(1) + " fps" : ""),
+    j.eta_sec != null ? "ETA: " + fmtDur(j.eta_sec) : ""].filter(Boolean).join("\n");
+  return { kind, label, chip, pct, tip, idle: false };
+}
+
+function workersModel(st){
+  if (!st || ENC_STATUS_FAILED) return { state: "offline", text: st ? "Offline" : "…", slots: [], tip: "Encode status unavailable" };
+  const jobs = st.active_jobs || [];
+  const wc = st.worker_config || {};
+  const maxW = Math.max(1, Number(wc.max_workers || 2));
+  const w = st.worker || {};
+  const running = st.daemon_online != null ? !!st.daemon_online : !!w.running;
+  const paused = !!st.worker_paused || !!w.paused;
+  const slots = jobs.map(wkSlotInfo);
+  const total = Math.max(maxW, jobs.length);
+  while (slots.length < total) slots.push({ kind: "idle", label: "IDLE", chip: "", pct: 0, idle: true,
+    tip: paused ? "Idle slot (worker paused)" : (running ? "Idle slot" : "Idle slot (daemon offline)") });
+  let state, text;
+  if (!running) { state = "offline"; text = "Offline"; }
+  else if (paused) { state = "paused"; text = "Paused"; }
+  else if (jobs.length === 0) { state = "idle"; text = "Idle"; }
+  else { state = "run"; text = jobs.length + " / " + maxW + " active"; }
+  const tip = "Workers: " + text + " · " + maxW + " slot" + (maxW === 1 ? "" : "s")
+    + " (" + (wc.max_hw_encodes ?? wc.max_vt_encodes ?? 1) + " HW · " + (wc.max_cpu_encodes ?? 1) + " CPU). Click to open the Encoding tab.";
+  return { state, text, slots, tip, compact: total >= 4 };
+}
+
+function workersCardHtml(){
+  const m = workersModel(LAST_ENC_STATUS);
+  let bottom;
+  if (m.compact) {
+    bottom = '<div class="wk-slots compact">' + m.slots.map(s =>
+      '<span class="wk-chip ' + s.kind + '" title="' + esc(s.tip) + '"><span class="wk-dot"></span>' + esc(s.chip) + '</span>').join("") + '</div>';
+  } else {
+    bottom = '<div class="wk-slots">' + m.slots.map(s =>
+      '<span class="wk-slot ' + s.kind + '" title="' + esc(s.tip) + '"><span class="fill" style="width:' + (s.idle ? 0 : s.pct).toFixed(1) + '%"></span><span class="txt">' + esc(s.label) + '</span></span>').join("") + '</div>';
+  }
+  return '<div class="card wk-card" id="wk-card" role="button" tabindex="0" title="' + esc(m.tip) + '">'
+    + '<div class="wk-top"><span class="label">Workers</span><span class="wk-dot ' + m.state + '"></span><span class="wk-state ' + m.state + '">' + esc(m.text) + '</span></div>'
+    + bottom + '</div>';
+}
+
+function wireWorkersCard(){
+  const el = $("wk-card");
+  if (!el) return;
+  el.onclick = () => showTab("encoding");
+  el.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showTab("encoding"); } };
+}
+
+function renderWorkersWidget(){
+  const el = $("wk-card");
+  if (!el) return;
+  el.outerHTML = workersCardHtml();
+  wireWorkersCard();
+}
+
 function renderStatus(st){
   const sc = st.scan || {};
   const pill = $("scanpill");
@@ -938,7 +1069,9 @@ function renderStatus(st){
     card("Est. % reclaimable", fmtPct(s.reclaim_pct), "green") +
     card("Queued", s.queued ?? 0, "accent") +
     card("Skipped", s.skipped ?? 0) +
-    card("Reclaimed so far", fmtBytes(s.reclaimed_bytes), "purple");
+    card("Reclaimed so far", fmtBytes(s.reclaimed_bytes), "purple") +
+    workersCardHtml();
+  wireWorkersCard();
   $("refreshed").textContent = "updated " + new Date().toLocaleTimeString();
   renderBanner(sc);
   const dn = s.deleted_count ?? 0;
@@ -1496,8 +1629,11 @@ function renderEncodeStatus(st){
 async function pollEncodeStatus(){
   try {
     const st = await api("/api/encode/status");
+    LAST_ENC_STATUS = st;
+    ENC_STATUS_FAILED = false;
     renderEncodeStatus(st);
-  } catch(e) {}
+  } catch(e) { ENC_STATUS_FAILED = true; }
+  renderWorkersWidget();
 }
 
 ENC.jobsById = {};
@@ -1772,6 +1908,8 @@ function showTab(t){
   S.tab = t;
   document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === t));
   ["candidates","folders","encoding","history","settings"].forEach(x => $("tab-"+x).hidden = x !== t);
+  $("footer-settings").hidden = t !== "settings";
+  $("footer-encoding").hidden = t !== "encoding";
   loadTab();
 }
 
@@ -2401,7 +2539,7 @@ refreshStatus(true);
 pollEncodeStatus();
 loadTab();
 setInterval(() => refreshStatus(false), 5000);
-setInterval(() => { if (S.tab === "encoding") pollEncodeStatus(); }, 2000);
+setInterval(() => pollEncodeStatus(), 3000);
 </script>
 </body>
 </html>
