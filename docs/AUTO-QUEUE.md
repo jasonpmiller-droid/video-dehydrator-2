@@ -35,7 +35,7 @@ Every active (not soft-deleted) file is considered and gets at most one skip rea
 | Order | Reason | Rule |
 | --- | --- | --- |
 | 1 | `root_excluded` | `auto_queue.roots` is set and the file is not under one of those roots. |
-| 2 | `skipped_folder` | The file is inside `.vd-originals/`, is individually skipped, or is under a skipped folder (`skips` table). |
+| 2 | `skipped_folder` | The file is inside `.vd-originals/`, is individually skipped (`files.manual_skip`, or an older per-file row in `skips`), or is under a skipped folder (folder rules in the `skips` table). |
 | 3 | `verdict_excluded` | The scan verdict is not in `auto_queue.verdicts` (default `bloated` and `shrink`). |
 | 4 | `stamped_done` | An `analysis_stamps` row for the unchanged file (same size, mtime within 2 s) has verdict `encoded` or `optimal` at the current or a newer `algo_version`. |
 | 5 | `below_min_pct` | Forecast potential savings are below `min_pct`, not positive, or cannot be estimated. Potential savings = `(size − estimate_bytes) / size`. **Percent only**: there is no per-file GB floor, so many small files that each save a little can still be processed. |

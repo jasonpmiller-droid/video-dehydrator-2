@@ -34,7 +34,7 @@ Only `bloated` and `shrink` are candidates for encoding and for auto-queue.
 `encode.algo_version` (default 1) identifies the encoding algorithm generation.
 
 - Output files carry metadata `VD_ALGO=v<algo_version>`, `VD_PRESET`, and `VD_QUALITY`.
-- When a swap completes, an `analysis_stamps` row with verdict `encoded` is recorded for the new file. When `auto` pre-analysis finds no acceptable preset, the job ends as `skipped_optimal` and a stamp with verdict `optimal` is recorded.
+- When a swap completes, an `analysis_stamps` row with verdict `encoded` is recorded for the new file. When `auto` pre-analysis finds no acceptable preset, or a full encode passes every structural, decode, and VMAF check but saves less than `min_save_pct` (including an output that is not smaller), the job ends as `skipped_optimal` (shown as **Skipped** in History) and a stamp with verdict `optimal` is recorded.
 - On scan, a file whose `VD_ALGO` tag is at least the current `algo_version` is marked `within` ("Already processed") and stamped.
 - Auto-queue skips unchanged files stamped `encoded` or `optimal` at the current or a newer `algo_version`.
 - Raising `algo_version` makes previously stamped files eligible again.
@@ -85,7 +85,9 @@ After encoding, the output must pass:
 - **Full decode check:** the output is decoded end to end and must produce no decode errors.
 - **VMAF:** `vmaf_samples` windows (default 6) of `vmaf_sample_sec` seconds (default 10), spread between 10% and 90% of the duration, scored with `libvmaf`. The engine aligns the source and output in time before scoring. It records mean, P5, minimum, and the worst timestamp.
 
-Any failure marks the job `failed_check`. For `failed_check`, a 10-second side-by-side preview around the worst frame is kept for inspection, and the large staged encode is deleted.
+A quality or structural failure marks the job `failed_check`. For `failed_check`, a 10-second side-by-side preview around the worst frame is kept for inspection, and the large staged encode is deleted.
+
+If the output passes every structural and decode check and the VMAF fail floors, and the only miss is savings below `min_save_pct` (or the output is not smaller), the job is not treated as a failure. It ends as `skipped_optimal`, shown as **Skipped** in History, the file is stamped `optimal` in `analysis_stamps`, and the staged encode is deleted. Like a Stage 2 `optimal` result, this means the algorithm decided the file is not worth replacing.
 
 ## 5. 3-band VMAF swap policy
 
@@ -109,6 +111,8 @@ Rules and safeguards:
 
 - **Frame-exact comparison PNGs.** Four before/after pairs are extracted into the job's staging folder: `worst` (the lowest-VMAF timestamp), `p25`, `p50`, and `p75`. The "after" frame is shifted by the detected sync offset so the same source frame is compared. The UI shows them side by side in the comparison modal.
 - **10-second preview clips.** On request, the UI generates a synced 10-second side-by-side MP4 (original on the left, new encode on the right, H.264/AAC) starting at a chosen timestamp, such as the worst frame or one of the percentile slots.
+- **Awaiting Review rows.** Mean and P5 pills are colored against the Auto-Approve thresholds: yellow in the manual-review band, green only when they meet Auto-Approve, and red below the fail floor. A yellow reason badge next to the preset names what kept the job out of auto-approve, for example `Review: Mean < 96, P5 < 93`, `Review: read-only folder`, or `Review: auto-approve off`.
+- **Approve & Swap in the comparison modal.** The button shows `Swapping…`, then an inline green `Approved & swapped ✓` for about a second, and then the modal closes. If the swap fails, the error is shown inline in the modal instead.
 
 From review you can **Approve** (swap), **Reject** (delete the staged encode; optionally skip the file), or **Re-queue** with another preset.
 

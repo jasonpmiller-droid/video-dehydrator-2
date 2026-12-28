@@ -92,6 +92,7 @@ One row per media path.
 | `is_10bit`, `is_interlaced`, `is_dolby_vision`, `is_hdr10`, `is_hdr10_plus`, `is_hlg`, `already_efficient` | Flags. `already_efficient` is true for HEVC/H.265 and AV1. |
 | `deleted_at` | Set when the file disappeared from a clean scan (soft delete). |
 | `dir_writable`, `dir_perm_info` | Cached writability of the containing folder and a uid/gid/mode summary. |
+| `manual_skip` | Set when the user explicitly skips this file (Skip, or reject-and-skip). Excludes it from Candidates and auto-queue. Manual skips are not counted in the header **Skipped** card. Older per-file `skips` rows are backfilled onto this column. |
 
 ### `decisions`
 
@@ -111,19 +112,20 @@ One row per encode attempt; the same row moves through the lifecycle.
 
 Indexes: `idx_jobs_state`, `idx_jobs_path`.
 
-Job states used by the code include `queued`, `running` (with stages such as `analyzing`, `waiting_hw`, `waiting_cpu`, `encoding`, `checking`, `checking_decode`, `checking_vmaf`, `extracting_frames`, `swapping`), `awaiting_review`, `completed`, `skipped_optimal`, `failed`, `failed_check`, `rejected`, `canceled`, and `reverted`.
+Job states used by the code include `queued`, `running` (with stages such as `analyzing`, `waiting_hw`, `waiting_cpu`, `encoding`, `checking`, `checking_decode`, `checking_vmaf`, `extracting_frames`, `swapping`), `awaiting_review`, `completed`, `skipped_optimal` (displayed as **Skipped**), `failed`, `failed_check`, `rejected`, `canceled`, and `reverted`.
 
 ### Other tables
 
 | Table | Purpose |
 | --- | --- |
-| `skips` | Manually skipped files or folders (`kind` = `file` or `dir`), with `size_bytes`, `target_kbps`, `skipped_at`. |
+| `skips` | Manually skipped folders (`kind` = `dir`) and older per-file skip rows (`kind` = `file`), with `size_bytes`, `target_kbps`, `skipped_at`. Current per-file manual exclusions are stored in `files.manual_skip`. |
 | `scan_runs` | One row per scan with counts (`seen`, `hits`, `shrink`, `lean`, `dv`, `nodur`, `within`, `errors`, `ignored`, `limited`). |
 | `scan_status` | Single row (`id = 1`) with live scan progress and `last_error`. |
 | `encode_status` | Single row (`id = 1`) with daemon/worker state, current job, stage, progress, and message. |
 | `events` | Append-only event log (`ts`, `kind`, `path`, `detail`, `scan_run_id`). |
-| `analysis_stamps` | Per-path record that a file was encoded or judged optimal for an `algo_version`, with size/mtime, verdict, chosen preset/quality, and predictions. Used to avoid re-processing unchanged files. |
+| `analysis_stamps` | Per-path record that a file was encoded or judged optimal for an `algo_version`, with size/mtime, verdict, chosen preset/quality, and predictions. Used to avoid re-processing unchanged files. A current-version `verdict = 'optimal'` stamp (Stage 2 optimal, or a full encode that missed only `min_save_pct`) is what the header **Skipped** card counts, for live files only. |
 | `originals_backups` | Registry of `.vd-originals/` backups (`backup_path`, `job_id`, `source_path`, `recorded_at`, `removed_at`, `removed_reason`), created on demand by the encode engine. |
+| `reclaimed_ledger` | Persistent per-swap savings log (`job_id`, `path`, `bytes_before`, `bytes_after`, `saved_bytes`, `preset`, `swapped_at`, `reverted_at`), indexed on `swapped_at`. A swap adds a row in the same transaction; Undo Swap sets `reverted_at`. It is backfilled idempotently from `jobs` and `events`, and deleting or purging job history does not touch it. **Reclaimed so far** and **Cumulative Saved** sum `saved_bytes` where `reverted_at IS NULL`. |
 
 ## Concurrency and locking
 
