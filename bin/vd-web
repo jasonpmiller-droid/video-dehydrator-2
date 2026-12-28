@@ -482,9 +482,9 @@ HTML = r"""<!DOCTYPE html>
       <strong id="enc-worker-title">Worker Idle</strong>
       <span class="chip" id="enc-pipe-chip"></span>
       <span class="spacer"></span>
-      <button class="btn green" id="enc-start" title="Resume claiming queued jobs. Also cancels a drain that has not finished yet.">Start Worker</button>
-      <button class="btn" id="enc-drain" title="Stop after current: finish active encodes (including checks, VMAF, and swap), claim no new queued jobs, then pause.">Stop after current</button>
-      <button class="btn" id="enc-drain-cancel" hidden title="Cancel drain and resume claiming queued jobs. Active encodes keep running.">Cancel drain</button>
+      <button class="btn green" id="enc-start" title="Resume claiming queued jobs. Also keeps running if a finish-and-stop is still waiting.">Start Worker</button>
+      <button class="btn" id="enc-drain" title="Finish the current encode (including checks, VMAF, and swap), start no new jobs, then pause.">Finish &amp; Stop</button>
+      <button class="btn" id="enc-drain-cancel" hidden title="Keep running and start queued jobs again. The current encode stays active.">Keep Running</button>
       <button class="btn danger" id="enc-stop" disabled title="Pause immediately: stop claiming new jobs and ask active encodes to stop cleanly.">Stop Worker</button>
     </div>
     <div class="active-list" id="enc-active-list"></div>
@@ -844,9 +844,9 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <p class="muted" style="margin:2px 0 8px;font-size:12px">Normal AAC/MP3/Opus tracks are always copied untouched; only PCM/FLAC/DTS/TrueHD or tracks above the threshold are transcoded (using Apple AudioToolbox AAC when available, otherwise ffmpeg's AAC encoder).</p>
     <h3>Auto-Queue (Rolling Buffer)</h3>
-    <p class="muted" style="margin:2px 0 8px;font-size:12px">When enabled, the always-on vd-encode daemon continuously keeps the encode queue topped up to the queue watermark from the files table (updated by vd-scan) while it is running and not paused or draining. It picks clean candidates: forecasted potential savings above the minimum %, no Heavy Audio or extra audio tracks, a writable folder, not HDR/Dolby Vision, settled, and never previously failed, rejected, or done. It holds off while too many jobs await review or workspace free space is low. Off by default; use Preview to see what it would pick.</p>
+    <p class="muted" style="margin:2px 0 8px;font-size:12px">When enabled, the always-on vd-encode daemon continuously keeps the encode queue topped up to the queue watermark from the files table (updated by vd-scan) while it is running and not paused or finishing. It picks clean candidates: forecasted potential savings above the minimum %, no Heavy Audio or extra audio tracks, a writable folder, not HDR/Dolby Vision, settled, and never previously failed, rejected, or done. It holds off while too many jobs await review or workspace free space is low. Off by default; use Preview to see what it would pick.</p>
     <div class="row">
-      <div><label class="chk" title="When on, the vd-encode daemon continuously tops the encode queue up to the queue watermark from the files table while it is running and not paused or draining (checked about every 15 seconds and after each job finishes). Off by default so you can preview first. Preview works either way."><input type="checkbox" id="cfg-aq-enabled"> Enable rolling auto-queue</label></div>
+      <div><label class="chk" title="When on, the vd-encode daemon continuously tops the encode queue up to the queue watermark from the files table while it is running and not paused or finishing (checked about every 15 seconds and after each job finishes). Off by default so you can preview first. Preview works either way."><input type="checkbox" id="cfg-aq-enabled"> Enable rolling auto-queue</label></div>
       <div><label title="Which scan verdicts auto-queue may pick. Bloated only is the stricter choice; bloated + shrink also includes files that are over budget but less severely.">Eligible verdicts</label>
         <select id="cfg-aq-verdicts">
           <option value="bloated,shrink">bloated + shrink</option>
@@ -1030,11 +1030,11 @@ function workersModel(st){
   const slots = jobs.map(wkSlotInfo);
   const total = Math.max(maxW, jobs.length);
   while (slots.length < total) slots.push({ kind: "idle", label: "IDLE", chip: "", pct: 0, idle: true,
-    tip: paused ? "Idle slot (worker paused)" : (draining ? "Idle slot (draining — not claiming new jobs)" : (running ? "Idle slot" : "Idle slot (daemon offline)")) });
+    tip: paused ? "Idle slot (worker paused)" : (draining ? "Idle slot (finishing current encode, then pausing)" : (running ? "Idle slot" : "Idle slot (daemon offline)")) });
   let state, text;
   if (!running) { state = "offline"; text = "Offline"; }
   else if (paused) { state = "paused"; text = "Paused"; }
-  else if (draining) { state = "draining"; text = jobs.length ? ("Draining · " + jobs.length + " / " + maxW) : "Draining"; }
+  else if (draining) { state = "draining"; text = jobs.length ? ("Finishing… · " + jobs.length + " / " + maxW) : "Finishing…"; }
   else if (jobs.length === 0) { state = "idle"; text = "Idle"; }
   else { state = "run"; text = jobs.length + " / " + maxW + " active"; }
   const tip = "Workers: " + text + " · " + maxW + " slot" + (maxW === 1 ? "" : "s")
@@ -1604,7 +1604,7 @@ function renderEncodeStatus(st){
   const ds = st.daemon_state || {};
   const wStage = ds.stage || (w.running ? (activeJobs.length > 0 ? "running" : "listening") : "offline");
   const sp = $("enc-stage");
-  sp.textContent = wStage.replace(/_/g, " ");
+  sp.textContent = wStage === "draining" ? "Finishing…" : wStage.replace(/_/g, " ");
   sp.className = "stage-pill " + wStage;
 
   const wt = $("enc-worker-title");
@@ -2057,11 +2057,11 @@ $("enc-start").onclick = async () => {
   catch(e) { toast(e.message, true); }
 };
 $("enc-drain").onclick = async () => {
-  try { const r = await api("/api/encode/drain", {}); toast(r.message || "Drain requested"); await pollEncodeStatus(); }
+  try { const r = await api("/api/encode/drain", {}); toast(r.message || "Finishing current encode, then pausing"); await pollEncodeStatus(); }
   catch(e) { toast(e.message, true); }
 };
 $("enc-drain-cancel").onclick = async () => {
-  try { const r = await api("/api/encode/drain/cancel", {}); toast(r.message || "Drain cancelled"); await pollEncodeStatus(); }
+  try { const r = await api("/api/encode/drain/cancel", {}); toast(r.message || "Keeping the worker running"); await pollEncodeStatus(); }
   catch(e) { toast(e.message, true); }
 };
 $("enc-stop").onclick = async () => {
@@ -4096,10 +4096,10 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True, "daemon_online": online, "paused": True, "draining": False,
                         "message": "No active jobs — worker paused"}
             return {"ok": True, "daemon_online": online, "paused": paused, "draining": draining,
-                    "message": "Drain requested"}
+                    "message": "Finishing current encode, then pausing"}
         return {"ok": True, "daemon_online": online, "paused": False, "draining": True,
                 "active_jobs": active,
-                "message": "Draining: finishing current job(s), then pausing. No new jobs will be claimed."}
+                "message": "Finishing current encode, then pausing. No new jobs will start."}
 
     def api_encode_drain_cancel(self):
         # Cancel drain = resume claiming, unless an immediate Stop already paused.
@@ -4110,14 +4110,14 @@ class Handler(BaseHTTPRequestHandler):
         if not worker_is_draining(self.db_path):
             online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
             return {"ok": True, "daemon_online": online, "paused": False, "draining": False,
-                    "message": "Worker is not draining"}
+                    "message": "Worker is already running"}
         set_worker_draining(self.db_path, False)
         online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
         if online:
             return {"ok": True, "daemon_online": True, "paused": False, "draining": False,
-                    "message": "Drain cancelled: vd-encode will resume claiming queued jobs"}
+                    "message": "Keeping the worker running: queued jobs will start again"}
         return {"ok": True, "daemon_online": False, "paused": False, "draining": False,
-                "message": "Drain cancelled, but the vd-encode daemon is offline"}
+                "message": "Keep Running saved, but the vd-encode daemon is offline"}
 
     def api_job_action(self, job_id: int, action: str, body: dict):
         c = self._conn()
@@ -4851,9 +4851,9 @@ def daemon_display_state(running: bool, paused: bool, w: dict, active_count: int
     if draining:
         if active_count > 0:
             return {"key": "draining", "stage": "draining",
-                    "label": "Draining — finishing current job(s), then pausing"}
+                    "label": "Finishing current encode, then pausing"}
         return {"key": "draining", "stage": "draining",
-                "label": "Draining — pausing now that current jobs have finished"}
+                "label": "Finishing… pausing now that current jobs have finished"}
     state = str((w or {}).get("state") or "")
     if active_count > 0:
         return {"key": "encoding", "stage": "running", "label": "Encoding"}

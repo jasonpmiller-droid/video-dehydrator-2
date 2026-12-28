@@ -50,7 +50,7 @@ sudo launchctl kickstart system/com.example.vd-scan
 sudo launchctl bootout system/com.example.vd-encode
 ```
 
-To pause encoding without unloading the daemon, use **Stop Worker** in the UI. That creates `work/worker-paused`, which survives restarts; **Start Worker** removes it. **Stop after current** creates `work/worker-draining` instead: active encodes finish (including checks, VMAF, and swap), no new jobs are claimed, and the daemon then pauses. While draining you can **Cancel drain** to resume claiming, or **Stop Worker** to stop immediately.
+To pause encoding without unloading the daemon, use **Stop Worker** in the UI. That creates `work/worker-paused`, which survives restarts; **Start Worker** removes it. **Finish & Stop** creates `work/worker-draining` instead: active encodes finish (including checks, VMAF, and swap), no new jobs are claimed, and the daemon then pauses. While the worker is finishing you can **Keep Running** to resume claiming, or **Stop Worker** to stop immediately.
 
 As an alternative without `sudo`, the same plists can be installed as LaunchAgents in `~/Library/LaunchAgents/` (remove the `UserName` key) and loaded with `launchctl bootstrap gui/$(id -u) ...`. LaunchAgents run only while that user is logged in.
 
@@ -160,9 +160,9 @@ Cautions:
 | --- | --- |
 | UI says **Daemon offline** | `sudo launchctl print system/com.example.vd-encode`; read `encode.err`. |
 | Worker shows **Paused** | `work/worker-paused` exists. Click **Start Worker**. |
-| Worker shows **Draining** | `work/worker-draining` exists. Current jobs finish, then the worker pauses. **Cancel drain** resumes claiming; **Stop Worker** stops immediately. |
+| Worker shows **Finishing…** | `work/worker-draining` exists. Current jobs finish, then the worker pauses. **Keep Running** resumes claiming; **Stop Worker** stops immediately. |
 | Worker shows paused for staging cap | Free space in staging, `staging_cap_gb`, `min_free_gb`. |
-| Jobs stay queued | Daemon paused, draining, or offline; staging cap; worker slots busy. |
+| Jobs stay queued | Daemon paused, finishing, or offline; staging cap; worker slots busy. |
 | Auto-queue adds nothing | Use **Preview Auto-Queue**: it shows block reasons (`disabled`, `queue_full`, `pending_review_limit`, `workspace_free_low`, `staging_cap`) and skip counts per reason. |
 | Approve fails with a permissions error | Folder is read-only over NFS; fix NAS permissions and retry. |
 | `database is locked` | Usually transient; writes retry with backoff. Check for long-running writers and that the DB is on local disk. |

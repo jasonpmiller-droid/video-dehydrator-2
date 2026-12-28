@@ -7,7 +7,7 @@ Auto-queue keeps the encode queue supplied with good candidates without anyone c
 `max_queued` is a **rolling watermark**, not a per-scan batch.
 
 - The daemon's supervisor checks about every 15 seconds, and again right after any job finishes.
-- If auto-queue is enabled, the daemon is not paused or draining, and the number of `queued` jobs is below `max_queued`, it runs one top-up pass.
+- If auto-queue is enabled, the daemon is not paused or finishing (`work/worker-draining`), and the number of `queued` jobs is below `max_queued`, it runs one top-up pass.
 - A pass fills only the open slots (`max_queued − queued now`), so the queue never grows past the watermark because of auto-queue.
 - As jobs finish and move on to review or completion, slots open and the next best candidates are added. The machine stays busy between scans instead of stopping after one small batch.
 - The top-up inserts rows into `jobs` exactly as the dashboard's Queue button does. It never opens, encodes, moves, or deletes media.
@@ -23,7 +23,7 @@ A top-up adds nothing while any gate blocks. Block reasons are reported by name.
 | --- | --- | --- |
 | `auto_queue.enabled` | `disabled` | Master switch. Off by default. |
 | `work/worker-paused` | (daemon skips the pass) | While the daemon is paused by **Stop Worker**, it does not top up. |
-| `work/worker-draining` | (daemon skips the pass) | While **Stop after current** is draining, it does not top up, so finishing jobs cannot pull new work into the queue. |
+| `work/worker-draining` | (daemon skips the pass) | While **Finish & Stop** is waiting for current jobs to finish, it does not top up, so those jobs cannot pull new work into the queue. |
 | `max_queued` | `queue_full` | No slots: queued jobs ≥ `max_queued`. |
 | `max_pending_review` | `pending_review_limit` | Jobs in `awaiting_review` ≥ limit. Keeps the review backlog, and staging disk use, bounded. |
 | `auto_queue.min_free_gb` | `workspace_free_low` | Free space on the staging volume is below this many GB. |

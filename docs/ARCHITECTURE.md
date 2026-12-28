@@ -50,7 +50,7 @@ On startup the daemon reconciles jobs left `running` by a crashed worker. On a f
 - Serves a single-page UI (tabs: **Candidates**, **Folders**, **Encoding**, **History**, **Settings**) and a JSON API from Python's `ThreadingHTTPServer`.
 - Reads the database for display and writes the user's intent: queue/unqueue, priority, skips, approve/reject/undo, settings, maintenance.
 - Writes `config.toml` on save, keeping the previous file as `config.toml.bak`.
-- Writes or removes `work/worker-paused` for Stop/Start, writes or removes `work/worker-draining` for Drain / Cancel drain, and creates `work/job-cancel/cancel-<id>` to cancel one active job.
+- Writes or removes `work/worker-paused` for Stop/Start, writes or removes `work/worker-draining` for Finish & Stop / Keep Running, and creates `work/job-cancel/cancel-<id>` to cancel one active job.
 - Starts `vd-scan` as a detached subprocess for **Scan Now** (refused with 409 if `scan.lock` is held).
 - Runs bulk approve in a background thread inside the web process, because approving is a file swap, not an encode.
 - Has no watchdog and does not start or stop `vd-encode`. The UI can be restarted or stopped without affecting scanning or encoding.
@@ -73,7 +73,7 @@ The web UI is a view and a control panel. If the design were scaled out, many UI
 | `vd.db` table `jobs` | `vd-web` (manual queue, priority, cancel of queued jobs), `vd-encode` (auto-queue, claiming, progress, results) | all | The queue and job lifecycle. |
 | `config.toml` | `vd-web` (Settings save) or a human | all | Settings. The daemon hot-reloads it. |
 | `work/worker-paused` | `vd-web` Stop creates it, Start removes it; a completed drain also creates it | `vd-encode --daemon` (~1 s) | Persistent pause. Survives daemon restarts. Immediate Stop also cancels a drain. |
-| `work/worker-draining` | `vd-web` Drain creates it; Cancel drain, Start, Stop, or drain completion removes it | `vd-encode --daemon` (~1 s) | Stop claiming new jobs while active encodes finish, then pause. Survives daemon restarts. Pause wins if both flags exist. |
+| `work/worker-draining` | `vd-web` Finish & Stop creates it; Keep Running, Start, Stop, or completion removes it | `vd-encode --daemon` (~1 s) | Stop claiming new jobs while active encodes finish, then pause. Survives daemon restarts. Pause wins if both flags exist. |
 | `work/job-cancel/cancel-<id>` | `vd-web` cancel of an active job | `vd-encode --daemon` (~1 s) | Cancel one job without pausing the daemon. Removed by the daemon when the job ends, or dropped if stale. |
 | `encode.lock`, `scan.lock` | the owning process | `vd-web` (to report online/running) | Single-instance locks (`fcntl.flock`). |
 
