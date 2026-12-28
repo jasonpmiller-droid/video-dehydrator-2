@@ -31,6 +31,7 @@ from vd.config import load_config, parse_picks, encode_config, auto_queue_config
 from vd import db as vddb  # noqa: E402
 from vd import encode as vdenc  # noqa: E402
 from vd import platform as vdplat  # noqa: E402
+from vd import workerctl  # noqa: E402
 from vd.core import assess_heavy_audio, is_heavy_audio_codec, normalize_lang_code, parse_keep_languages, short_audio_codec_label  # noqa: E402
 
 BULK_LOCK = threading.Lock()
@@ -147,10 +148,12 @@ HTML = r"""<!DOCTYPE html>
   .wk-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; display: inline-block; }
   .wk-dot.run { background: var(--green); box-shadow: 0 0 6px rgba(63,185,80,.7); }
   .wk-dot.paused { background: var(--yellow); }
+  .wk-dot.draining { background: var(--accent); }
   .wk-dot.idle { background: var(--muted); }
   .wk-dot.offline { background: var(--red); opacity: .8; }
   .wk-state.run { color: var(--green); }
   .wk-state.paused { color: var(--yellow); }
+  .wk-state.draining { color: var(--accent); }
   .wk-state.idle { color: var(--muted); }
   .wk-state.offline { color: var(--red); }
   .wk-slots { display: flex; gap: 5px; min-width: 0; }
@@ -331,6 +334,8 @@ HTML = r"""<!DOCTYPE html>
   .stage-pill.analyzing { background:rgba(88,166,255,.15); border-color:var(--accent); color:var(--accent); }
   .stage-pill.skipped_optimal { background:rgba(139,148,158,.15); border-color:var(--muted); color:var(--muted); }
   .probe-note { margin-top:4px; font-size:11px; color:var(--muted); }
+  .stage-pill.paused { background:rgba(210,153,34,.15); border-color:var(--yellow); color:var(--yellow); }
+  .stage-pill.draining { background:rgba(88,166,255,.15); border-color:var(--accent); color:var(--accent); }
   .stage-pill.failed, .stage-pill.failed_check, .stage-pill.paused_cap, .stage-pill.dead { background:rgba(248,81,73,.15); border-color:var(--red); color:var(--red); }
   .mismatch-list { margin-top:4px; font-size:12px; color:var(--red); line-height:1.45; }
   .mismatch-list div { margin-top:2px; }
@@ -477,8 +482,10 @@ HTML = r"""<!DOCTYPE html>
       <strong id="enc-worker-title">Worker Idle</strong>
       <span class="chip" id="enc-pipe-chip"></span>
       <span class="spacer"></span>
-      <button class="btn green" id="enc-start">Start Worker</button>
-      <button class="btn danger" id="enc-stop" disabled>Stop Worker</button>
+      <button class="btn green" id="enc-start" title="Resume claiming queued jobs. Also cancels a drain that has not finished yet.">Start Worker</button>
+      <button class="btn" id="enc-drain" title="Stop after current: finish active encodes (including checks, VMAF, and swap), claim no new queued jobs, then pause.">Stop after current</button>
+      <button class="btn" id="enc-drain-cancel" hidden title="Cancel drain and resume claiming queued jobs. Active encodes keep running.">Cancel drain</button>
+      <button class="btn danger" id="enc-stop" disabled title="Pause immediately: stop claiming new jobs and ask active encodes to stop cleanly.">Stop Worker</button>
     </div>
     <div class="active-list" id="enc-active-list"></div>
   </div>
@@ -795,10 +802,11 @@ HTML = r"""<!DOCTYPE html>
       <div><label title="If an encode makes no progress for this many seconds, it is treated as stalled and stopped.">Stall timeout (sec)</label><input id="cfg-enc-stall" type="number" min="60" step="30"></div>
     </div>
     <div class="row">
-      <div><label title="How many jobs vd-encode may work on at once, from 1 to 4. Analysis, checks, and VMAF can overlap while only one hardware encode runs.">Max concurrent jobs (pipelined)</label><input id="cfg-enc-maxworkers" type="number" min="1" max="4" step="1"></div>
-      <div><label title="How many hardware encodes (VideoToolbox, NVENC, ...) may run at the same time, from 1 to 4. 1 is the usual choice; raise it only if your hardware encoder has spare capacity.">Max hardware encodes (VideoToolbox/NVENC)</label><input id="cfg-enc-maxhw" type="number" min="1" max="4" step="1"></div>
-      <div><label title="How many software x265 or x264 encodes may run at the same time, from 1 to 4.">Max CPU encodes (x265/x264)</label><input id="cfg-enc-maxcpu" type="number" min="1" max="4" step="1"></div>
+      <div><label title="Total job slots (1–4). Each slot can analyze, wait for an encoder, encode, run checks/VMAF, or swap. This is not the same as the hardware or CPU encode limits: extra slots let later stages of one job overlap the encode of another. Saved immediately, but vd-encode reads this only at daemon start — restart vd-encode after changing it.">Max concurrent jobs (pipelined)</label><input id="cfg-enc-maxworkers" type="number" min="1" max="4" step="1" title="Total job slots (1–4). Each slot can analyze, wait for an encoder, encode, run checks/VMAF, or swap. Extra slots overlap later stages with another job's encode. Restart the vd-encode daemon after changing this; saving alone does not apply it."></div>
+      <div><label title="How many hardware encodes (VideoToolbox or NVENC) may run at the same time, from 1 to 4. Jobs above this limit wait in waiting_hw. This is independent of max concurrent jobs: you can pipeline extra slots for analysis and VMAF while only one hardware encode runs. Saved immediately, but vd-encode reads this only at daemon start — restart vd-encode after changing it.">Max hardware encodes (VideoToolbox/NVENC)</label><input id="cfg-enc-maxhw" type="number" min="1" max="4" step="1" title="Simultaneous VideoToolbox or NVENC encodes (1–4). Extra jobs wait for a hardware slot. Restart the vd-encode daemon after changing this; saving alone does not apply it."></div>
+      <div><label title="How many software x265 or x264 encodes may run at the same time, from 1 to 4. Jobs above this limit wait in waiting_cpu. CPU slots are separate from hardware slots, so a CPU encode can run beside a hardware encode if a job slot is free. Saved immediately, but vd-encode reads this only at daemon start — restart vd-encode after changing it.">Max CPU encodes (x265/x264)</label><input id="cfg-enc-maxcpu" type="number" min="1" max="4" step="1" title="Simultaneous x265 or x264 encodes (1–4). Extra jobs wait for a CPU slot. Restart the vd-encode daemon after changing this; saving alone does not apply it."></div>
     </div>
+    <p class="muted" id="cfg-enc-pool-hint" style="margin:2px 0 8px;font-size:12px">Max concurrent jobs is the total number of worker slots. Max hardware encodes and Max CPU encodes cap how many of those jobs may be in the actual hardware or software encode step at once; other slots can still overlap analysis, quality checks, and VMAF. Saving writes these values to config.toml immediately, but they take effect only after you restart the vd-encode daemon.</p>
     <h3>Audio &amp; Language Policy</h3>
     <div class="row">
       <div><label title="Show the Heavy Audio badge when audio is at least this percent of an SD file (576p or smaller). Lower-resolution files are allowed a higher share before the warning.">Heavy Audio warn — SD ≤576p (%)</label><input id="cfg-aud-sd" type="number" min="5" max="80" step="1"></div>
@@ -836,9 +844,9 @@ HTML = r"""<!DOCTYPE html>
     </div>
     <p class="muted" style="margin:2px 0 8px;font-size:12px">Normal AAC/MP3/Opus tracks are always copied untouched; only PCM/FLAC/DTS/TrueHD or tracks above the threshold are transcoded (using Apple AudioToolbox AAC when available, otherwise ffmpeg's AAC encoder).</p>
     <h3>Auto-Queue (Rolling Buffer)</h3>
-    <p class="muted" style="margin:2px 0 8px;font-size:12px">When enabled, the always-on vd-encode daemon continuously keeps the encode queue topped up to the queue watermark from the files table (updated by vd-scan) while it is running and not paused. It picks clean candidates: forecasted potential savings above the minimum %, no Heavy Audio or extra audio tracks, a writable folder, not HDR/Dolby Vision, settled, and never previously failed, rejected, or done. It holds off while too many jobs await review or workspace free space is low. Off by default; use Preview to see what it would pick.</p>
+    <p class="muted" style="margin:2px 0 8px;font-size:12px">When enabled, the always-on vd-encode daemon continuously keeps the encode queue topped up to the queue watermark from the files table (updated by vd-scan) while it is running and not paused or draining. It picks clean candidates: forecasted potential savings above the minimum %, no Heavy Audio or extra audio tracks, a writable folder, not HDR/Dolby Vision, settled, and never previously failed, rejected, or done. It holds off while too many jobs await review or workspace free space is low. Off by default; use Preview to see what it would pick.</p>
     <div class="row">
-      <div><label class="chk" title="When on, the vd-encode daemon continuously tops the encode queue up to the queue watermark from the files table while it is running and not paused (checked about every 15 seconds and after each job finishes). Off by default so you can preview first. Preview works either way."><input type="checkbox" id="cfg-aq-enabled"> Enable rolling auto-queue</label></div>
+      <div><label class="chk" title="When on, the vd-encode daemon continuously tops the encode queue up to the queue watermark from the files table while it is running and not paused or draining (checked about every 15 seconds and after each job finishes). Off by default so you can preview first. Preview works either way."><input type="checkbox" id="cfg-aq-enabled"> Enable rolling auto-queue</label></div>
       <div><label title="Which scan verdicts auto-queue may pick. Bloated only is the stricter choice; bloated + shrink also includes files that are over budget but less severely.">Eligible verdicts</label>
         <select id="cfg-aq-verdicts">
           <option value="bloated,shrink">bloated + shrink</option>
@@ -1018,13 +1026,15 @@ function workersModel(st){
   const w = st.worker || {};
   const running = st.daemon_online != null ? !!st.daemon_online : !!w.running;
   const paused = !!st.worker_paused || !!w.paused;
+  const draining = !paused && (!!st.worker_draining || !!w.draining);
   const slots = jobs.map(wkSlotInfo);
   const total = Math.max(maxW, jobs.length);
   while (slots.length < total) slots.push({ kind: "idle", label: "IDLE", chip: "", pct: 0, idle: true,
-    tip: paused ? "Idle slot (worker paused)" : (running ? "Idle slot" : "Idle slot (daemon offline)") });
+    tip: paused ? "Idle slot (worker paused)" : (draining ? "Idle slot (draining — not claiming new jobs)" : (running ? "Idle slot" : "Idle slot (daemon offline)")) });
   let state, text;
   if (!running) { state = "offline"; text = "Offline"; }
   else if (paused) { state = "paused"; text = "Paused"; }
+  else if (draining) { state = "draining"; text = jobs.length ? ("Draining · " + jobs.length + " / " + maxW) : "Draining"; }
   else if (jobs.length === 0) { state = "idle"; text = "Idle"; }
   else { state = "run"; text = jobs.length + " / " + maxW + " active"; }
   const tip = "Workers: " + text + " · " + maxW + " slot" + (maxW === 1 ? "" : "s")
@@ -1590,6 +1600,7 @@ function renderEncodeStatus(st){
   if (pcChip) pcChip.textContent = maxW + " slot" + (maxW === 1 ? "" : "s") + " · " + maxHw + " HW · " + maxCpu + " CPU";
 
   const wPaused = !!st.worker_paused;
+  const wDraining = !wPaused && !!st.worker_draining;
   const ds = st.daemon_state || {};
   const wStage = ds.stage || (w.running ? (activeJobs.length > 0 ? "running" : "listening") : "offline");
   const sp = $("enc-stage");
@@ -1645,8 +1656,19 @@ function renderEncodeStatus(st){
   // The always-on vd-encode daemon stays alive (lock held, w.running) while
   // paused, so Start must be enabled whenever the worker is paused.
   const isPaused = wPaused || !!w.paused;
+  const isDraining = !isPaused && (wDraining || !!w.draining);
   $("enc-start").disabled = !!w.running && !isPaused;
   $("enc-stop").disabled = !w.running || isPaused;
+  const drainBtn = $("enc-drain");
+  const drainCancelBtn = $("enc-drain-cancel");
+  if (drainBtn) {
+    drainBtn.hidden = isDraining;
+    drainBtn.disabled = !w.running || isPaused || isDraining;
+  }
+  if (drainCancelBtn) {
+    drainCancelBtn.hidden = !isDraining;
+    drainCancelBtn.disabled = !isDraining;
+  }
 
   const bb = $("bulk-banner");
   if (ba.running) {
@@ -2032,6 +2054,14 @@ document.body.addEventListener("click", (ev) => {
 
 $("enc-start").onclick = async () => {
   try { const r = await api("/api/encode/start", {}); toast(r.message || "Worker started"); await pollEncodeStatus(); }
+  catch(e) { toast(e.message, true); }
+};
+$("enc-drain").onclick = async () => {
+  try { const r = await api("/api/encode/drain", {}); toast(r.message || "Drain requested"); await pollEncodeStatus(); }
+  catch(e) { toast(e.message, true); }
+};
+$("enc-drain-cancel").onclick = async () => {
+  try { const r = await api("/api/encode/drain/cancel", {}); toast(r.message || "Drain cancelled"); await pollEncodeStatus(); }
   catch(e) { toast(e.message, true); }
 };
 $("enc-stop").onclick = async () => {
@@ -3077,6 +3107,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(self.api_encode_start())
             elif parsed.path == "/api/encode/stop":
                 self._json(self.api_encode_stop())
+            elif parsed.path == "/api/encode/drain":
+                self._json(self.api_encode_drain())
+            elif parsed.path == "/api/encode/drain/cancel":
+                self._json(self.api_encode_drain_cancel())
             elif parsed.path == "/api/jobs/bulk-approve":
                 self._json(self.api_jobs_bulk_approve(body))
             elif parsed.path == "/api/maintenance/reset":
@@ -3543,6 +3577,7 @@ class Handler(BaseHTTPRequestHandler):
             w["running"] = running
             # Persisted Stop Worker flag; the daemon stays alive while paused.
             w["paused"] = worker_is_paused(self.db_path)
+            w["draining"] = worker_is_draining(self.db_path)
             if not running and w.get("state") in ("running", "starting"):
                 w["state"] = "dead"
                 w["stage"] = "dead"
@@ -3636,7 +3671,11 @@ class Handler(BaseHTTPRequestHandler):
             "worker": w,
             "daemon_online": running,
             "worker_paused": worker_is_paused(self.db_path),
-            "daemon_state": daemon_display_state(running, worker_is_paused(self.db_path), w, len(active_jobs)),
+            "worker_draining": worker_is_draining(self.db_path),
+            "daemon_state": daemon_display_state(
+                running, worker_is_paused(self.db_path), w, len(active_jobs),
+                draining=worker_is_draining(self.db_path),
+            ),
             "active_jobs": active_jobs,
             "active_job": active_jobs[0] if active_jobs else None,
             "worker_config": {
@@ -4013,27 +4052,72 @@ class Handler(BaseHTTPRequestHandler):
             c.close()
 
     def api_encode_start(self):
-        # Start = clear the persisted pause flag. The always-on vd-encode daemon
-        # notices within ~1s and resumes. vd-web never spawns vd-encode.
+        # Start = clear the persisted pause and drain flags. The always-on
+        # vd-encode daemon notices within ~1s and resumes. vd-web never spawns vd-encode.
         set_worker_paused(self.db_path, False)
         online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
         if online:
-            return {"ok": True, "daemon_online": True, "paused": False,
+            return {"ok": True, "daemon_online": True, "paused": False, "draining": False,
                     "message": "Resumed: vd-encode daemon is online and will pick up queued jobs"}
-        return {"ok": True, "daemon_online": False, "paused": False,
+        return {"ok": True, "daemon_online": False, "paused": False, "draining": False,
                 "message": "Pause cleared, but the vd-encode daemon is offline (start the vd-encode daemon)"}
 
     def api_encode_stop(self):
         # Stop = persist the pause flag. The vd-encode daemon sees it within ~1s,
         # stops any active encode cleanly, and stays alive paused until Start.
-        # vd-web never signals or kills vd-encode.
+        # vd-web never signals or kills vd-encode. Immediate stop also cancels drain.
         set_worker_paused(self.db_path, True)
         online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
         if online:
-            return {"ok": True, "daemon_online": True, "paused": True,
+            return {"ok": True, "daemon_online": True, "paused": True, "draining": False,
                     "message": "Paused: vd-encode will stop cleanly within a couple of seconds and stay paused until Start"}
-        return {"ok": True, "daemon_online": False, "paused": True,
+        return {"ok": True, "daemon_online": False, "paused": True, "draining": False,
                 "message": "Paused (vd-encode daemon is offline)"}
+
+    def api_encode_drain(self):
+        # Drain = stop claiming new jobs, let active encodes finish, then pause.
+        if worker_is_paused(self.db_path):
+            online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
+            return {"ok": True, "daemon_online": online, "paused": True, "draining": False,
+                    "message": "Already paused"}
+        set_worker_draining(self.db_path, True)
+        c = self._conn()
+        try:
+            vdenc.reconcile_dead_worker(c, self.db_path)
+            active = workerctl.count_active_jobs(c)
+        finally:
+            c.close()
+        online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
+        if active == 0:
+            workerctl.complete_drain_if_idle(self.db_path)
+            paused = worker_is_paused(self.db_path)
+            draining = worker_is_draining(self.db_path)
+            if paused:
+                return {"ok": True, "daemon_online": online, "paused": True, "draining": False,
+                        "message": "No active jobs — worker paused"}
+            return {"ok": True, "daemon_online": online, "paused": paused, "draining": draining,
+                    "message": "Drain requested"}
+        return {"ok": True, "daemon_online": online, "paused": False, "draining": True,
+                "active_jobs": active,
+                "message": "Draining: finishing current job(s), then pausing. No new jobs will be claimed."}
+
+    def api_encode_drain_cancel(self):
+        # Cancel drain = resume claiming, unless an immediate Stop already paused.
+        if worker_is_paused(self.db_path):
+            online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
+            return {"ok": True, "daemon_online": online, "paused": True, "draining": False,
+                    "message": "Worker is paused — click Start to resume"}
+        if not worker_is_draining(self.db_path):
+            online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
+            return {"ok": True, "daemon_online": online, "paused": False, "draining": False,
+                    "message": "Worker is not draining"}
+        set_worker_draining(self.db_path, False)
+        online = vdenc.encode_lock_held(Path(self.db_path).parent / "encode.lock")
+        if online:
+            return {"ok": True, "daemon_online": True, "paused": False, "draining": False,
+                    "message": "Drain cancelled: vd-encode will resume claiming queued jobs"}
+        return {"ok": True, "daemon_online": False, "paused": False, "draining": False,
+                "message": "Drain cancelled, but the vd-encode daemon is offline"}
 
     def api_job_action(self, job_id: int, action: str, body: dict):
         c = self._conn()
@@ -4755,7 +4839,8 @@ def render_html(cfg: dict) -> str:
     return HTML.replace('/*VD_HOST*/{"presets": null, "default_preset": "auto"}', json.dumps(host), 1)
 
 
-def daemon_display_state(running: bool, paused: bool, w: dict, active_count: int) -> dict:
+def daemon_display_state(running: bool, paused: bool, w: dict, active_count: int,
+                         draining: bool = False) -> dict:
     """Summarize the always-on vd-encode daemon for the Encoding tab banner."""
     if not running:
         return {"key": "offline", "stage": "offline",
@@ -4763,6 +4848,12 @@ def daemon_display_state(running: bool, paused: bool, w: dict, active_count: int
     if paused:
         return {"key": "paused", "stage": "paused",
                 "label": "Paused (stopped by user — click Start to resume)"}
+    if draining:
+        if active_count > 0:
+            return {"key": "draining", "stage": "draining",
+                    "label": "Draining — finishing current job(s), then pausing"}
+        return {"key": "draining", "stage": "draining",
+                "label": "Draining — pausing now that current jobs have finished"}
     state = str((w or {}).get("state") or "")
     if active_count > 0:
         return {"key": "encoding", "stage": "running", "label": "Encoding"}
@@ -4774,31 +4865,39 @@ def daemon_display_state(running: bool, paused: bool, w: dict, active_count: int
 
 
 def worker_paused_path(db_path) -> Path:
-    return Path(db_path).parent / "work" / "worker-paused"
+    return workerctl.worker_paused_path(db_path)
+
+
+def worker_draining_path(db_path) -> Path:
+    return workerctl.worker_draining_path(db_path)
 
 
 def job_cancel_dir(db_path) -> Path:
-    return Path(db_path).parent / "work" / "job-cancel"
+    return workerctl.job_cancel_dir(db_path)
 
 
 def worker_is_paused(db_path) -> bool:
     """True if the operator clicked Stop Worker (persists across vd-web restarts)."""
-    try:
-        return worker_paused_path(db_path).exists()
-    except OSError:
-        return False
+    return workerctl.worker_is_paused(db_path)
+
+
+def worker_is_draining(db_path) -> bool:
+    """True while Drain / Stop after current is in effect and the worker is not paused."""
+    return workerctl.worker_is_draining(db_path)
 
 
 def set_worker_paused(db_path, paused: bool) -> None:
-    p = worker_paused_path(db_path)
     try:
-        if paused:
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(str(time.time()) + "\n", encoding="utf-8")
-        elif p.exists():
-            p.unlink()
+        workerctl.set_worker_paused(db_path, paused)
     except OSError as e:
         print("vd-web: could not update worker-paused flag: " + str(e), flush=True)
+
+
+def set_worker_draining(db_path, draining: bool) -> None:
+    try:
+        workerctl.set_worker_draining(db_path, draining)
+    except OSError as e:
+        print("vd-web: could not update worker-draining flag: " + str(e), flush=True)
 
 
 

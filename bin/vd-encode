@@ -18,6 +18,7 @@ sys.path.insert(0, str(VD_HOME / "lib"))
 from vd import config as vdcfg  # noqa: E402
 from vd import db as vddb  # noqa: E402
 from vd import encode as vdenc  # noqa: E402
+from vd import workerctl  # noqa: E402
 
 
 def _load_cfg(config_path: str, staging_dir_override: str | None) -> dict:
@@ -29,12 +30,17 @@ def _load_cfg(config_path: str, staging_dir_override: str | None) -> dict:
 
 def worker_paused_path(db_path) -> Path:
     """Flag file written by vd-web's Stop button; removed by Start."""
-    return Path(db_path).parent / "work" / "worker-paused"
+    return workerctl.worker_paused_path(db_path)
+
+
+def worker_draining_path(db_path) -> Path:
+    """Flag file written by vd-web's Drain / Stop after current button."""
+    return workerctl.worker_draining_path(db_path)
 
 
 def job_cancel_dir(db_path) -> Path:
     """Directory of per-job cancel request files written by vd-web (cancel-<job_id>)."""
-    return Path(db_path).parent / "work" / "job-cancel"
+    return workerctl.job_cancel_dir(db_path)
 
 
 class CombinedStop:
@@ -60,6 +66,7 @@ class CombinedStop:
 
 
 PAUSED_MESSAGE = "Paused (stopped by user — click Start to resume)"
+DRAINING_MESSAGE = "Draining (finishing current jobs, then pausing)"
 LISTENING_MESSAGE = "Listening for queued jobs (queue empty)"
 AUTO_QUEUE_INTERVAL_SEC = 15.0
 SUPERVISOR_TICK_SEC = 1.0
@@ -197,6 +204,7 @@ def main() -> int:
 
             listen = bool(args.daemon)
             pause_path = worker_paused_path(db_path)
+            drain_path = worker_draining_path(db_path)
             cancel_dir = job_cancel_dir(db_path)
             pause_cancel = threading.Event()   # set while worker-paused exists
             job_cancels: dict[int, threading.Event] = {}
@@ -210,6 +218,12 @@ def main() -> int:
             def _is_paused() -> bool:
                 try:
                     return pause_path.exists()
+                except OSError:
+                    return False
+
+            def _is_draining() -> bool:
+                try:
+                    return (not pause_path.exists()) and drain_path.exists()
                 except OSError:
                     return False
 
@@ -239,7 +253,7 @@ def main() -> int:
                 with claim_lock:
                     if stop_event.is_set() or paused_cap_reason:
                         return None, None, False
-                    if listen and (_is_paused() or pause_cancel.is_set()):
+                    if listen and (_is_paused() or _is_draining() or pause_cancel.is_set()):
                         return None, None, True
                     _reload_config_if_changed()
                     jcfg = live["cfg"] if listen else _load_cfg(args.config, args.staging_dir)
@@ -317,6 +331,8 @@ def main() -> int:
                                 if capped:
                                     _record_idle_state(wconn, "paused_cap", "paused_cap",
                                                        f"Listening, paused ({reason})")
+                                elif _is_draining():
+                                    _record_idle_state(wconn, "draining", "draining", DRAINING_MESSAGE)
                                 elif not _is_paused():
                                     _record_idle_state(wconn, "listening", "listening", LISTENING_MESSAGE)
                                 stop_event.wait(2.5)
@@ -381,6 +397,7 @@ def main() -> int:
                 from vd.autoqueue import evaluate_auto_queue, summary_line
                 sconn = vddb.connect(db_path, init=False)
                 was_paused = None
+                was_draining = None
                 last_topup = 0.0
                 seen_finished = 0
                 last_block_log = [None]
@@ -388,6 +405,7 @@ def main() -> int:
                     try:
                         _reload_config_if_changed()
                         paused = _is_paused()
+                        draining = _is_draining()
                         if paused != was_paused:
                             if paused:
                                 pause_cancel.set()
@@ -403,11 +421,41 @@ def main() -> int:
                                 if was_paused:
                                     print("vd-encode: worker-paused cleared — resuming", flush=True)
                             was_paused = paused
+                        if draining != was_draining:
+                            if draining:
+                                with claim_lock:
+                                    n_active = len(active_jobs)
+                                    listen_state["key"] = None
+                                print("vd-encode: worker-draining set — claiming no new jobs"
+                                      + (f", finishing {n_active} active job(s)" if n_active else ""),
+                                      flush=True)
+                            elif was_draining and not paused:
+                                with claim_lock:
+                                    listen_state["key"] = None
+                                print("vd-encode: worker-draining cleared — resuming claims", flush=True)
+                            was_draining = draining
+                        if draining:
+                            with claim_lock:
+                                busy = bool(active_jobs)
+                            if not busy:
+                                if workerctl.complete_drain_if_idle(db_path):
+                                    paused = _is_paused()
+                                    draining = _is_draining()
+                                    was_paused = paused
+                                    was_draining = draining
+                                    if paused:
+                                        pause_cancel.set()
+                                        print("vd-encode: drain complete — paused", flush=True)
                         if paused:
                             with claim_lock:
                                 busy = bool(active_jobs)
                             if not busy:
                                 _record_idle_state(sconn, "paused", "paused", PAUSED_MESSAGE)
+                        elif draining:
+                            with claim_lock:
+                                busy = bool(active_jobs)
+                            if not busy:
+                                _record_idle_state(sconn, "draining", "draining", DRAINING_MESSAGE)
 
                         # Per-job cancel requests from vd-web.
                         try:
@@ -444,7 +492,7 @@ def main() -> int:
                         job_finished = fin != seen_finished
                         seen_finished = fin
                         now = time.monotonic()
-                        if not paused and (job_finished or now - last_topup >= AUTO_QUEUE_INTERVAL_SEC):
+                        if not paused and not draining and (job_finished or now - last_topup >= AUTO_QUEUE_INTERVAL_SEC):
                             last_topup = now
                             aq = vdcfg.auto_queue_config(live["cfg"])
                             if aq["enabled"]:

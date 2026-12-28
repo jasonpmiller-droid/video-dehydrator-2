@@ -26,7 +26,8 @@ A headless macOS / Apple Silicon and Linux video-library optimizer with a local 
 │   ├── encode.py              # encode engine: pre-analysis, ffmpeg, checks, VMAF, frames, swap, undo, resets
 │   ├── autoqueue.py           # rolling auto-queue gates and per-file eligibility
 │   ├── platform.py            # tool discovery and cached ffmpeg capability probe
-│   └── thermal.py             # temperature/power telemetry (macOS smctemp, Linux hwmon/nvidia-smi)
+│   ├── thermal.py             # temperature/power telemetry (macOS smctemp, Linux hwmon/nvidia-smi)
+│   └── workerctl.py           # pause/drain flag files shared by vd-encode and vd-web
 ├── launchd/                   # sanitized LaunchDaemon templates (*.plist.example)
 ├── systemd/                   # sanitized systemd unit templates (*.example)
 ├── tools/                     # optional local ffmpeg/ffprobe binaries, not committed
@@ -46,7 +47,7 @@ A headless macOS / Apple Silicon and Linux video-library optimizer with a local 
 1. **Three-process separation.**
    - `vd-scan` only updates the database (`files`, `decisions`, `scan_runs`, `scan_status`, `events`, `analysis_stamps`). It does not queue or encode.
    - `vd-encode --daemon` is the always-on sustain daemon. It owns queue depth (rolling auto-queue top-up) and the encode lifecycle.
-   - `vd-web` is a request-driven UI/API. It reads state and records intent. It must not spawn, signal, or kill `vd-encode`. Start/Stop in the UI only clear or create `work/worker-paused`; cancelling one active job only creates `work/job-cancel/cancel-<id>`.
+   - `vd-web` is a request-driven UI/API. It reads state and records intent. It must not spawn, signal, or kill `vd-encode`. Start/Stop in the UI only clear or create `work/worker-paused`; Drain / Stop after current creates `work/worker-draining` so the daemon claims no new jobs while active encodes finish, then the daemon (or vd-web if already idle) replaces that flag with `work/worker-paused`. Cancelling one active job only creates `work/job-cancel/cancel-<id>`.
    - Known exception to review before changing: the maintenance scopes `all_jobs` and `all` (Settings and `vd-reset`) call `_stop_worker_if_running()`, which sends `SIGTERM` to the process holding `encode.lock`. Under `launchd` with `KeepAlive`, the daemon is restarted afterwards.
    - `vd-web` does start `vd-scan` as a subprocess when the user clicks **Scan Now**. That is intentional.
 2. **The queue is a SQLite table.** `jobs` rows with `state = 'queued'` are the queue. Claiming is an atomic `UPDATE ... WHERE id = ? AND state = 'queued'` under an in-process lock, ordered by `COALESCE(priority, 0) DESC, id ASC`.
@@ -85,7 +86,7 @@ Notes:
 - Do not run `--daemon` against the live database while the `launchd` daemon is running; the lock will refuse the second instance, and pointing a second daemon at the live DB is not a test.
 - Exercise auto-queue logic by calling `vd.autoqueue.evaluate_auto_queue(conn, cfg, dry_run=True)` on a temporary database. Dry-run never writes.
 - `vd-reset` defaults to dry-run unless `--yes` is passed.
-- There is no committed automated test suite; add temporary-database tests rather than testing on the live library.
+- There is no committed automated test suite in older checkouts; add temporary-database tests rather than testing on the live library. Drain, pause, and worker-control API coverage lives in `tests/`.
 
 ## Things that are easy to get wrong
 
