@@ -37,6 +37,7 @@ BULK_LOCK = threading.Lock()
 BULK_STATE = {
     "running": False, "total": 0, "done": 0, "succeeded": 0,
     "failed": 0, "current_job_id": None, "errors": [], "finished_at": None,
+    "job_ids": [], "pending_ids": [], "failed_ids": [],
 }
 
 CANDIDATE_DECISIONS = ("bloated", "shrink")
@@ -322,6 +323,9 @@ HTML = r"""<!DOCTYPE html>
   .stage-pill.encoding, .stage-pill.running, .stage-pill.starting { background:rgba(88,166,255,.15); border-color:var(--accent); color:var(--accent); }
   .stage-pill.waiting_hw, .stage-pill.waiting_vt, .stage-pill.waiting_cpu { background:rgba(210,153,34,.15); border-color:var(--yellow); color:var(--yellow); }
   .stage-pill.checking, .stage-pill.checking_vmaf, .stage-pill.checking_decode, .stage-pill.extracting_frames, .stage-pill.vmaf, .stage-pill.swapping { background:rgba(188,140,255,.15); border-color:var(--purple); color:var(--purple); }
+  tr.row-swapping td { background:rgba(188,140,255,.07); }
+  tr.row-swapping.row-swap-active td { background:rgba(188,140,255,.16); }
+  .stage-pill.queued_swap { background:rgba(139,148,158,.15); border-color:var(--muted); color:var(--muted); }
   .stage-pill.awaiting_review { background:rgba(210,153,34,.15); border-color:var(--yellow); color:var(--yellow); }
   .stage-pill.completed { background:rgba(63,185,80,.15); border-color:var(--green); color:var(--green); }
   .stage-pill.analyzing { background:rgba(88,166,255,.15); border-color:var(--accent); color:var(--accent); }
@@ -1343,7 +1347,7 @@ async function loadSettings(){
     || '<tr><td colspan="4" class="muted">Nothing skipped.</td></tr>';
 }
 
-const ENC = { selected: new Set(), lastActiveSig: null, lastWorkerRunning: null, lastBulkRunning: false, abMode: false, abShowBefore: false };
+const ENC = { selected: new Set(), bulkIds: new Set(), bulkActiveId: null, bulkTotal: 0, bulkDone: 0, bulkRunning: false, lastBulkDone: -1, lastActiveSig: null, lastWorkerRunning: null, lastBulkRunning: false, abMode: false, abShowBefore: false };
 
 function vmafChip(label, val, minReq){
   if (val == null) return "";
@@ -1502,10 +1506,38 @@ function renderCheckDetails(checks){
 }
 
 function updateBulkBtn(){
-  const n = ENC.selected.size;
   const btn = $("bulk-approve");
+  if (ENC.bulkRunning) {
+    const cur = Math.min(ENC.bulkTotal, ENC.bulkDone + 1);
+    btn.textContent = "Swapping " + cur + " of " + ENC.bulkTotal + "…";
+    btn.disabled = true;
+    return;
+  }
+  let n = 0;
+  for (const id of ENC.selected) if (!ENC.bulkIds.has(id)) n++;
   btn.textContent = "Bulk Approve Selected (" + n + ")";
   btn.disabled = n === 0;
+}
+
+// Sync the in-flight bulk batch from server state (survives page reloads).
+function syncBulkState(ba){
+  const running = !!ba.running;
+  ENC.bulkRunning = running;
+  ENC.bulkTotal = ba.total || 0;
+  ENC.bulkDone = ba.done || 0;
+  ENC.bulkActiveId = running ? (ba.current_job_id ?? null) : null;
+  if (running) {
+    const pending = new Set((ba.pending_ids || []).map(Number));
+    ENC.bulkIds = pending;
+    for (const id of (ba.job_ids || [])) {
+      const nid = Number(id);
+      if (!pending.has(nid)) ENC.selected.delete(nid);
+    }
+  } else {
+    ENC.bulkIds = new Set();
+  }
+  // Failed swaps go back to awaiting_review: leave them selectable (unchecked) again.
+  for (const id of (ba.failed_ids || [])) ENC.selected.delete(Number(id));
 }
 
 function renderEncodeStatus(st){
@@ -1514,6 +1546,10 @@ function renderEncodeStatus(st){
   const t = st.telemetry || {};
   const w = st.worker || {};
   const ba = st.bulk_approve || {};
+  const prevBulkIds = Array.from(ENC.bulkIds).join(",");
+  const prevActive = ENC.bulkActiveId;
+  syncBulkState(ba);
+  updateBulkBtn();
 
   const badge = $("enc-badge");
   const pc = k.pending_count || 0;
@@ -1627,7 +1663,9 @@ function renderEncodeStatus(st){
   const activeSig = activeJobs.map(j => j.id).join(",");
   const changed = (ENC.lastWorkerRunning !== null && ENC.lastWorkerRunning !== !!w.running)
     || (ENC.lastActiveSig !== null && ENC.lastActiveSig !== activeSig)
-    || (ENC.lastBulkRunning && !ba.running);
+    || (ENC.lastBulkRunning !== !!ba.running)
+    || (prevBulkIds !== Array.from(ENC.bulkIds).join(","))
+    || (prevActive !== ENC.bulkActiveId);
   ENC.lastWorkerRunning = !!w.running;
   ENC.lastActiveSig = activeSig;
   ENC.lastBulkRunning = !!ba.running;
@@ -1652,7 +1690,7 @@ async function loadEncodeJobs(){
   if (d.review_thresholds) ENC.reviewThresholds = d.review_thresholds;
   ENC.jobsById = {};
   for (const r of rows) ENC.jobsById[r.id] = r;
-  const review = rows.filter(j => j.state === "awaiting_review");
+  const review = rows.filter(j => j.state === "awaiting_review" || j.state === "swapping");
   const queued = rows.filter(j => j.state === "queued");
   const hist = rows.filter(j => ["completed","done","skipped_optimal","failed","failed_check","reverted","rejected","canceled"].includes(j.state));
   const histWhen = j => Number(j.finished_at ?? j.started_at ?? j.selected_at ?? 0);
@@ -1675,15 +1713,21 @@ async function loadEncodeJobs(){
   // Keep only still-valid selections
   const revIds = new Set(review.map(j => j.id));
   for (const id of Array.from(ENC.selected)) { if (!revIds.has(id)) ENC.selected.delete(id); }
-  $("rev-count").textContent = review.length + " awaiting review";
-  $("rev-all").checked = review.length > 0 && review.every(j => ENC.selected.has(j.id));
+  const nInFlight = review.filter(j => j.state === "swapping" || ENC.bulkIds.has(j.id)).length;
+  $("rev-count").textContent = (review.length - nInFlight) + " awaiting review" + (nInFlight ? " · " + nInFlight + " swapping" : "");
+  const selectable = review.filter(j => j.state !== "swapping" && !ENC.bulkIds.has(j.id));
+  $("rev-all").checked = selectable.length > 0 && selectable.every(j => ENC.selected.has(j.id));
+  $("rev-all").disabled = selectable.length === 0;
   updateBulkBtn();
 
   document.querySelector("#enc-review tbody").innerHTML = review.map(j => {
-    const checked = ENC.selected.has(j.id) ? " checked" : "";
+    const inFlight = j.state === "swapping" || ENC.bulkIds.has(j.id);
+    const isActive = j.state === "swapping" || ENC.bulkActiveId === j.id;
+    const checked = (inFlight || ENC.selected.has(j.id)) ? " checked" : "";
+    const lockAttr = inFlight ? ' disabled title="Part of the running bulk approve"' : "";
     const cmdHtml = j.command ? '<details class="cmd-det"><summary>ffmpeg command</summary><pre class="mono">'+esc(j.command)+'</pre></details>' : "";
-    return '<tr>'
-      + '<td><input type="checkbox" class="rev-chk" data-id="'+j.id+'"'+checked+'></td>'
+    return '<tr' + (inFlight ? ' class="row-swapping' + (isActive ? ' row-swap-active' : '') + '"' : '') + '>'
+      + '<td><input type="checkbox" class="rev-chk" data-id="'+j.id+'"'+checked+lockAttr+'></td>'
       + '<td><div class="mono name" title="'+esc(j.path)+'">'+esc(j.name)+'</div>'
       + '<div style="margin-top:3px"><span class="chip">'+esc(j.preset || "default")+'</span>'+audioWarnBadge(j.audio_warn)+audioPlanBadge(j.audio_plan_summary)+roDirBadge(j.dir_writable, j.dir_perm_info)+reviewReasonBadge(j)+(j.speed ? ' <span class="muted">'+Number(j.speed).toFixed(2)+'x</span>' : '')+'</div>'+cmdHtml+'</td>'
       + '<td class="num nowrap"><div>'+fmtBytes(j.orig_bytes)+' → <strong>'+fmtBytes(j.new_bytes)+'</strong></div>'
@@ -1691,11 +1735,15 @@ async function loadEncodeJobs(){
       + (function(){ const th = reviewThresholds(); return '<td>'+reviewVmafChip("Mean", j.vmaf_mean, th.autoMean, th.minMean)+reviewVmafChip("p5", j.vmaf_p5, th.autoP5, th.minP5)+vmafChip("Min", j.vmaf_min, 85); })()
       + (j.worst_ts!=null ? '<div class="muted" style="font-size:11px;margin-top:2px">worst @ '+fmtDur(j.worst_ts)+'</div>' : '')+'</td>'
       + '<td>'+checkChips(j.checks)+renderPreAnalysis(j.checks)+renderCheckDetails(j.checks)+'</td>'
-      + '<td class="nowrap">'
+      + (inFlight
+        ? '<td class="nowrap">' + (isActive
+            ? '<span class="stage-pill swapping">Swapping…</span>'
+            : '<span class="stage-pill queued_swap">Queued to swap</span>') + '</td></tr>'
+        : '<td class="nowrap">'
       + '<button class="btn small primary" data-ea="frames" data-id="'+j.id+'">Compare Side-by-Side</button> '
       + '<button class="btn small green" data-ea="approve" data-id="'+j.id+'">Approve &amp; Swap</button> '
       + '<button class="btn small danger" data-ea="reject" data-id="'+j.id+'">Reject</button>'
-      + '</td></tr>';
+      + '</td></tr>');
   }).join("") || '<tr><td colspan="6" class="muted">No encodes awaiting review.</td></tr>';
 
   const upCnt = $("upnext-count");
@@ -2004,6 +2052,7 @@ $("clear-queue").onclick = async (ev) => {
 $("enc-refresh").onclick = () => loadEncoding();
 $("rev-all").onchange = (e) => {
   document.querySelectorAll(".rev-chk").forEach(chk => {
+    if (chk.disabled) return;
     chk.checked = e.target.checked;
     const id = parseInt(chk.dataset.id);
     if (chk.checked) ENC.selected.add(id); else ENC.selected.delete(id);
@@ -2018,7 +2067,8 @@ document.body.addEventListener("change", (ev) => {
   }
 });
 $("bulk-approve").onclick = async () => {
-  const ids = Array.from(ENC.selected);
+  if (ENC.bulkRunning) return;
+  const ids = Array.from(ENC.selected).filter(id => !ENC.bulkIds.has(id));
   if (!ids.length) return;
   const okBulk = await appConfirm({
     title: "Bulk Approve & Swap",
@@ -2028,11 +2078,17 @@ $("bulk-approve").onclick = async () => {
   });
   if (!okBulk) return;
   try {
+    // Mark the batch in flight immediately so rows stay checked + locked.
+    ENC.bulkIds = new Set(ids); ENC.bulkRunning = true; ENC.bulkTotal = ids.length; ENC.bulkDone = 0; ENC.bulkActiveId = ids[0];
+    updateBulkBtn(); loadEncodeJobs();
     const r = await api("/api/jobs/bulk-approve", { job_ids: ids });
     toast(r.message || "Bulk approve started");
-    ENC.selected.clear(); updateBulkBtn();
     await pollEncodeStatus();
-  } catch(e) { toast(e.message, true); }
+  } catch(e) {
+    ENC.bulkIds = new Set(); ENC.bulkRunning = false; ENC.bulkActiveId = null;
+    updateBulkBtn(); loadEncodeJobs();
+    toast(e.message, true);
+  }
 };
 $("fm-close").onclick = () => { $("fm-video").pause(); $("frame-modal").hidden = true; };
 
@@ -3572,6 +3628,9 @@ class Handler(BaseHTTPRequestHandler):
         with BULK_LOCK:
             bulk = dict(BULK_STATE)
             bulk["errors"] = list(BULK_STATE["errors"])
+            bulk["job_ids"] = list(BULK_STATE["job_ids"])
+            bulk["pending_ids"] = list(BULK_STATE["pending_ids"])
+            bulk["failed_ids"] = list(BULK_STATE["failed_ids"])
 
         return {
             "worker": w,
@@ -4057,6 +4116,7 @@ class Handler(BaseHTTPRequestHandler):
             BULK_STATE.update({
                 "running": True, "total": len(ids), "done": 0, "succeeded": 0,
                 "failed": 0, "current_job_id": None, "errors": [], "finished_at": None,
+                "job_ids": list(ids), "pending_ids": list(ids), "failed_ids": [],
             })
 
         db_path = self.db_path
@@ -4075,14 +4135,20 @@ class Handler(BaseHTTPRequestHandler):
                         with BULK_LOCK:
                             BULK_STATE["failed"] += 1
                             BULK_STATE["errors"].append(f"#{jid}: {e}")
+                            BULK_STATE["failed_ids"].append(jid)
                     finally:
                         with BULK_LOCK:
                             BULK_STATE["done"] += 1
+                            try:
+                                BULK_STATE["pending_ids"].remove(jid)
+                            except ValueError:
+                                pass
             finally:
                 c.close()
                 with BULK_LOCK:
                     BULK_STATE["running"] = False
                     BULK_STATE["current_job_id"] = None
+                    BULK_STATE["pending_ids"] = []
                     BULK_STATE["finished_at"] = time.time()
 
         threading.Thread(target=_worker, daemon=True).start()
