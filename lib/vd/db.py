@@ -202,6 +202,17 @@ def migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE files ADD COLUMN dir_writable INTEGER")
     if "dir_perm_info" not in cols:
         conn.execute("ALTER TABLE files ADD COLUMN dir_perm_info TEXT")
+    # files.manual_skip: user explicitly ignored this file (Skip / reject+skip).
+    # Folder rules stay in skips (kind='dir') so new files in an ignored folder stay ignored.
+    if "manual_skip" not in cols:
+        conn.execute("ALTER TABLE files ADD COLUMN manual_skip INTEGER NOT NULL DEFAULT 0")
+    conn.execute(
+        """
+        UPDATE files SET manual_skip = 1
+         WHERE COALESCE(manual_skip, 0) = 0
+           AND path IN (SELECT path FROM skips WHERE COALESCE(kind, 'file') <> 'dir')
+        """
+    )
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS scan_status (
@@ -859,6 +870,12 @@ def load_skips(conn: sqlite3.Connection) -> tuple[set[str], list[str]]:
             dirs.append(r["path"].rstrip("/"))
         else:
             files.add(r["path"])
+    # Manual per-file skips are also marked on files.manual_skip.
+    try:
+        for r in conn.execute("SELECT path FROM files WHERE COALESCE(manual_skip, 0) = 1"):
+            files.add(r["path"])
+    except sqlite3.OperationalError:
+        pass
     return files, dirs
 
 

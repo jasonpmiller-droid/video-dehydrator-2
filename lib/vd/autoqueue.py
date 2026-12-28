@@ -208,6 +208,7 @@ def evaluate_auto_queue(conn, cfg: dict, dry_run: bool = True, now: float | None
 
     rows = conn.execute(
         "SELECT f.path, f.root, f.size_bytes, f.duration_sec, f.width, f.height, f.video_codec, "
+        "f.manual_skip, "
         "f.video_bitrate, f.audio_codecs, f.dir_writable, f.mtime, f.color_transfer, "
         "f.is_dolby_vision, f.is_hdr10, f.is_hdr10_plus, f.is_hlg, "
         "d.decision, d.estimate_bytes "
@@ -236,6 +237,7 @@ def evaluate_auto_queue(conn, cfg: dict, dry_run: bool = True, now: float | None
         if roots and not any(_under(path, rt) or (r["root"] and _under(str(r["root"]), rt)) for rt in roots):
             reason = "root_excluded"
         elif (_in_originals(path) or path in skip_files
+              or int(r["manual_skip"] or 0) == 1
               or any(path == d or path.startswith(d + "/") for d in skip_dirs)):
             reason = "skipped_folder"
         elif (r["decision"] or "") not in verdicts:

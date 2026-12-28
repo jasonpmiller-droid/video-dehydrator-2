@@ -2477,6 +2477,7 @@ def reject_job(conn: sqlite3.Connection, job_id: int, add_skip: bool = False) ->
             """,
             (job["path"], job.get("orig_bytes") or job.get("bytes_before"), now),
         )
+        conn.execute("UPDATE files SET manual_skip = 1 WHERE path = ?", (job["path"],))
     vddb.add_event(conn, "encode_rejected", job["path"], json.dumps({"job_id": job_id, "skip": add_skip}))
     conn.commit()
     return {"ok": True, "job_id": job_id, "skipped": add_skip}
@@ -3255,7 +3256,7 @@ def process_job(
                 f"best: {best_t['quality_label']} ({best_t['vmaf_mean']:.1f} VMAF, {best_t['predicted_save_pct']:.1f}% save)"
                 if best_t else "no candidate succeeded"
             )
-            msg = f"Optimal — no preset met VMAF ≥{enc_cfg['vmaf_min_mean']:g} & ≥{enc_cfg['min_save_pct']:g}% savings ({best_str})"
+            msg = f"Skipped — already optimal: no preset met VMAF ≥{enc_cfg['vmaf_min_mean']:g} & ≥{enc_cfg['min_save_pct']:g}% savings ({best_str})"
             now = time.time()
             conn.execute(
                 """
@@ -3452,6 +3453,78 @@ def process_job(
             failures.append(f"VMAF error: {e}")
 
     if failures:
+        # A full encode that passes every structural/decode check and the VMAF fail
+        # floor, and only misses the minimum-savings bar, is not a failure: the
+        # algorithm decided it is not worth replacing. Treat it like Stage 2 optimal.
+        savings_chk = checks.get("savings") or {}
+        vmaf_chk = checks.get("vmaf")
+        only_low_savings = (
+            not savings_chk.get("ok", True)
+            and all(f.startswith("savings too low") for f in failures)
+            and isinstance(vmaf_chk, dict)
+            and not vmaf_chk.get("error")
+            and vmaf_chk.get("band") != "fail"
+        )
+        if only_low_savings:
+            min_save = float(savings_chk.get("min_save_pct", enc_cfg.get("min_save_pct", 15.0)))
+            if save_pct < 0:
+                msg = f"Skipped: output not smaller ({save_pct:.1f}% saved, < {min_save:.1f}% min)"
+            else:
+                msg = f"Skipped: saved {save_pct:.1f}% (< {min_save:.1f}% min)"
+            try:
+                if os.path.exists(dst):
+                    os.unlink(dst)
+            except OSError:
+                pass
+            now = time.time()
+            try:
+                st_m = os.stat(src).st_mtime
+            except OSError:
+                st_m = now
+
+            def _do_skip():
+                conn.execute(
+                    """
+                    UPDATE jobs
+                       SET state = 'skipped_optimal', stage = 'skipped_optimal',
+                           finished_at = ?, progress_pct = 100.0,
+                           error = ?, failure_reason = ?, note = ?,
+                           checks_json = ?,
+                           vmaf_mean = COALESCE(?, vmaf_mean),
+                           vmaf_p5 = COALESCE(?, vmaf_p5),
+                           vmaf_min = COALESCE(?, vmaf_min)
+                     WHERE id = ?
+                    """,
+                    (
+                        now, msg, msg, msg, json.dumps(checks),
+                        vmaf_res.get("mean") if vmaf_res else None,
+                        vmaf_res.get("p5") if vmaf_res else None,
+                        vmaf_res.get("min") if vmaf_res else None,
+                        job_id,
+                    ),
+                )
+                vddb.record_stamp(
+                    conn, src, orig_bytes, st_m,
+                    algo_version=algo_version,
+                    verdict="optimal",
+                    chosen_preset=job.get("preset"),
+                    predicted_save_pct=round(save_pct, 2),
+                    predicted_vmaf=(vmaf_res or {}).get("mean"),
+                    detail={
+                        "source": "full_encode_min_savings",
+                        "reason": msg,
+                        "job_id": job_id,
+                        "save_pct": round(save_pct, 2),
+                        "min_save_pct": min_save,
+                        "orig_bytes": orig_bytes,
+                        "new_bytes": new_bytes,
+                    },
+                )
+                vddb.add_event(conn, "encode_skipped_min_savings", src, msg[:400])
+
+            vddb.run_write(conn, _do_skip)
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return "skipped_optimal"
         _fail_job("failed_check", "; ".join(failures), checks=checks, vmaf_res=vmaf_res)
         return "failed_check"
 
