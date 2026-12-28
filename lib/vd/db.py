@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sqlite3
 import time
@@ -305,7 +306,293 @@ def migrate(conn: sqlite3.Connection) -> None:
         "ON analysis_stamps(algo_version, verdict)"
     )
 
+
+    # Persistent savings ledger (survives history deletes/purges and resets).
+    # job_id is not UNIQUE on purpose: jobs.id can be reused after a reset.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS reclaimed_ledger (
+          id           INTEGER PRIMARY KEY,
+          job_id       INTEGER,
+          path         TEXT NOT NULL,
+          bytes_before INTEGER NOT NULL,
+          bytes_after  INTEGER NOT NULL,
+          saved_bytes  INTEGER NOT NULL,
+          preset       TEXT,
+          swapped_at   REAL NOT NULL,
+          reverted_at  REAL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reclaimed_ledger_swapped_at ON reclaimed_ledger(swapped_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_reclaimed_ledger_job_path ON reclaimed_ledger(job_id, path)"
+    )
+    backfill_reclaimed_ledger(conn)
+
     conn.commit()
+
+
+
+# ---------------------------------------------------------------------------
+# Reclaimed-space ledger
+# ---------------------------------------------------------------------------
+# Persistent record of every swap (and its revert, if any). Unlike jobs rows it
+# survives history deletes/purges and vd-reset, so "Reclaimed so far" and
+# "Cumulative Saved" stay correct. job_id is intentionally NOT unique: jobs.id
+# is a plain INTEGER PRIMARY KEY, so SQLite can hand a deleted job's id to a
+# later job (this happened on Eden: job 9 was swapped, cleared by an all_jobs
+# reset, and id 9 was reused by a different file that was also swapped).
+
+_LEDGER_MATCH_WINDOW_SEC = 900.0
+
+
+def _json_obj(raw) -> dict:
+    if not raw:
+        return {}
+    try:
+        d = json.loads(raw)
+    except (TypeError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _int_or_none(v) -> int | None:
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def record_reclaimed(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int | None,
+    path: str,
+    bytes_before: int,
+    bytes_after: int,
+    preset: str | None = None,
+    swapped_at: float | None = None,
+    reverted_at: float | None = None,
+) -> int | None:
+    """Insert one swap into reclaimed_ledger (no commit; caller's transaction).
+
+    Idempotent for the same swap: if a row with the same job_id and path was
+    recorded within a few minutes of swapped_at, nothing is inserted.
+    Returns the new row id, or None if it was already recorded.
+    """
+    ts = float(swapped_at if swapped_at is not None else time.time())
+    before = int(bytes_before)
+    after = int(bytes_after)
+    if job_id is not None:
+        dup = conn.execute(
+            "SELECT id FROM reclaimed_ledger WHERE job_id = ? AND path = ? "
+            "AND ABS(swapped_at - ?) <= ? LIMIT 1",
+            (int(job_id), str(path), ts, _LEDGER_MATCH_WINDOW_SEC),
+        ).fetchone()
+    else:
+        dup = conn.execute(
+            "SELECT id FROM reclaimed_ledger WHERE job_id IS NULL AND path = ? "
+            "AND ABS(swapped_at - ?) <= 1.0 LIMIT 1",
+            (str(path), ts),
+        ).fetchone()
+    if dup:
+        return None
+    cur = conn.execute(
+        """
+        INSERT INTO reclaimed_ledger
+          (job_id, path, bytes_before, bytes_after, saved_bytes, preset, swapped_at, reverted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (int(job_id) if job_id is not None else None, str(path), before, after,
+         before - after, preset, ts, reverted_at),
+    )
+    return int(cur.lastrowid)
+
+
+def mark_reclaimed_reverted(
+    conn: sqlite3.Connection,
+    *,
+    job_id: int | None,
+    path: str | None,
+    reverted_at: float | None = None,
+) -> int:
+    """Mark the swap for this job (or, failing that, the latest live swap of path) reverted.
+
+    Matches job_id together with path when both are known, because job ids can be
+    reused after history resets. No commit. Returns the number of rows updated.
+    """
+    ts = float(reverted_at if reverted_at is not None else time.time())
+    row = None
+    if job_id is not None and path:
+        row = conn.execute(
+            "SELECT id FROM reclaimed_ledger WHERE job_id = ? AND path = ? AND reverted_at IS NULL "
+            "AND swapped_at <= ? ORDER BY swapped_at DESC, id DESC LIMIT 1",
+            (int(job_id), str(path), ts + _LEDGER_MATCH_WINDOW_SEC),
+        ).fetchone()
+    if row is None and job_id is not None and not path:
+        row = conn.execute(
+            "SELECT id FROM reclaimed_ledger WHERE job_id = ? AND reverted_at IS NULL "
+            "ORDER BY swapped_at DESC, id DESC LIMIT 1",
+            (int(job_id),),
+        ).fetchone()
+    if row is None and path:
+        row = conn.execute(
+            "SELECT id FROM reclaimed_ledger WHERE path = ? AND reverted_at IS NULL "
+            "AND swapped_at <= ? ORDER BY swapped_at DESC, id DESC LIMIT 1",
+            (str(path), ts + _LEDGER_MATCH_WINDOW_SEC),
+        ).fetchone()
+    if row is None:
+        return 0
+    conn.execute(
+        "UPDATE reclaimed_ledger SET reverted_at = ? WHERE id = ? AND reverted_at IS NULL",
+        (ts, row[0]),
+    )
+    return 1
+
+
+def _ledger_has_swap(conn, job_id, path, ts) -> bool:
+    if job_id is not None:
+        r = conn.execute(
+            "SELECT 1 FROM reclaimed_ledger WHERE job_id = ? AND path = ? "
+            "AND ABS(swapped_at - ?) <= ? LIMIT 1",
+            (int(job_id), str(path), float(ts), _LEDGER_MATCH_WINDOW_SEC),
+        ).fetchone()
+        if r:
+            return True
+        # Same job id + path swapped once and recorded live with a different clock? Fall through.
+    r = conn.execute(
+        "SELECT 1 FROM reclaimed_ledger WHERE path = ? AND ABS(swapped_at - ?) <= 5.0 LIMIT 1",
+        (str(path), float(ts)),
+    ).fetchone()
+    return bool(r)
+
+
+def backfill_reclaimed_ledger(conn: sqlite3.Connection) -> dict:
+    """Idempotently fill reclaimed_ledger from jobs and events history.
+
+    1. jobs in state completed/done with known before/after bytes.
+    2. encode_swapped events whose job row is gone (history deleted / reset) or
+       now belongs to a different file (job id reuse). Original size comes from
+       the job row if it still matches, else from an encode_original_deleted
+       event for the same backup (freed_bytes), else from the backup file on
+       disk if it still exists. Swaps whose original size cannot be recovered
+       are skipped and counted.
+    3. Reverts: jobs in state reverted, and encode_reverted events.
+    Safe to call any time; never double-counts.
+    """
+    stats = {"from_jobs": 0, "from_events": 0, "unresolved_events": 0, "reverted": 0}
+
+    # --- 1. existing completed jobs -------------------------------------------------
+    for j in conn.execute(
+        """
+        SELECT id, path, preset, swapped_at, finished_at, reviewed_at,
+               COALESCE(orig_bytes, bytes_before) AS b_before,
+               COALESCE(new_bytes, bytes_after) AS b_after
+          FROM jobs
+         WHERE state IN ('completed', 'done')
+        """
+    ).fetchall():
+        before, after = _int_or_none(j["b_before"]), _int_or_none(j["b_after"])
+        if before is None or after is None:
+            continue
+        ts = j["swapped_at"] or j["reviewed_at"] or j["finished_at"] or 0.0
+        if _ledger_has_swap(conn, j["id"], j["path"], ts):
+            continue
+        if record_reclaimed(
+            conn, job_id=j["id"], path=j["path"], bytes_before=before, bytes_after=after,
+            preset=j["preset"], swapped_at=ts,
+        ) is not None:
+            stats["from_jobs"] += 1
+
+    # --- 2. swap events whose job row no longer matches ------------------------------
+    freed_by_backup: dict[str, int] = {}
+    for ev in conn.execute(
+        "SELECT detail FROM events WHERE kind = 'encode_original_deleted' ORDER BY id"
+    ).fetchall():
+        d = _json_obj(ev["detail"])
+        fb = _int_or_none(d.get("freed_bytes"))
+        if d.get("backup") and fb and fb > 0:
+            freed_by_backup[str(d["backup"])] = fb
+
+    for ev in conn.execute(
+        "SELECT id, ts, path, detail FROM events WHERE kind = 'encode_swapped' ORDER BY id"
+    ).fetchall():
+        d = _json_obj(ev["detail"])
+        jid = _int_or_none(d.get("job_id"))
+        path = ev["path"]
+        ts = float(ev["ts"] or 0.0)
+        if not path:
+            continue
+        job = None
+        if jid is not None:
+            job = conn.execute("SELECT * FROM jobs WHERE id = ?", (jid,)).fetchone()
+        if job is not None and job["path"] == path and job["state"] in ("completed", "done"):
+            continue  # handled in step 1
+        if _ledger_has_swap(conn, jid, path, ts):
+            continue
+        after = _int_or_none(d.get("new_bytes"))
+        before = None
+        preset = None
+        if job is not None and job["path"] == path:
+            before = _int_or_none(job["orig_bytes"] if job["orig_bytes"] is not None else job["bytes_before"])
+            if after is None:
+                after = _int_or_none(job["new_bytes"] if job["new_bytes"] is not None else job["bytes_after"])
+            preset = job["preset"]
+        backup = d.get("backup")
+        if before is None and backup:
+            before = freed_by_backup.get(str(backup))
+        if before is None and backup:
+            try:
+                if os.path.isfile(backup):
+                    before = int(os.path.getsize(backup))
+            except OSError:
+                before = None
+        if before is None or after is None:
+            stats["unresolved_events"] += 1
+            continue
+        reverted_at = None
+        if job is not None and job["path"] == path and job["state"] == "reverted":
+            reverted_at = ts
+        if record_reclaimed(
+            conn, job_id=jid, path=path, bytes_before=before, bytes_after=after,
+            preset=preset, swapped_at=ts, reverted_at=reverted_at,
+        ) is not None:
+            stats["from_events"] += 1
+
+    # --- 3. reverts ------------------------------------------------------------------
+    for j in conn.execute("SELECT id, path FROM jobs WHERE state = 'reverted'").fetchall():
+        stats["reverted"] += mark_reclaimed_reverted(conn, job_id=j["id"], path=j["path"])
+    for ev in conn.execute(
+        "SELECT ts, path, detail FROM events WHERE kind = 'encode_reverted' ORDER BY id"
+    ).fetchall():
+        d = _json_obj(ev["detail"])
+        jid = _int_or_none(d.get("job_id"))
+        ts = float(ev["ts"] or 0.0)
+        # Only mark a swap that happened before this revert and is still live.
+        row = None
+        if jid is not None and ev["path"]:
+            row = conn.execute(
+                "SELECT id FROM reclaimed_ledger WHERE job_id = ? AND path = ? AND reverted_at IS NULL "
+                "AND swapped_at <= ? ORDER BY swapped_at DESC, id DESC LIMIT 1",
+                (jid, ev["path"], ts),
+            ).fetchone()
+        if row is None and ev["path"]:
+            # Fall back to path only if the job id in the event does not identify a live swap,
+            # and only when that swap predates the revert.
+            row = conn.execute(
+                "SELECT id FROM reclaimed_ledger WHERE path = ? AND reverted_at IS NULL "
+                "AND swapped_at <= ? ORDER BY swapped_at DESC, id DESC LIMIT 1",
+                (ev["path"], ts),
+            ).fetchone()
+        if row is not None:
+            conn.execute("UPDATE reclaimed_ledger SET reverted_at = ? WHERE id = ?", (ts, row["id"]))
+            stats["reverted"] += 1
+    return stats
 
 
 def upsert_file(

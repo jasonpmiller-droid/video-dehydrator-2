@@ -2637,9 +2637,12 @@ class Handler(BaseHTTPRequestHandler):
             "SELECT COUNT(*) FROM files f JOIN decisions d ON d.path = f.path WHERE " + SKIPPED_SQL
             + " AND f.deleted_at IS NULL"
         ).fetchone()[0]
+        # Persistent ledger: survives history deletes/purges and resets; reverted swaps excluded.
+        vddb.backfill_reclaimed_ledger(c)
+        c.commit()
         done = c.execute(
-            "SELECT COUNT(*) n, COALESCE(SUM(bytes_before - bytes_after),0) s FROM jobs "
-            "WHERE state='done' AND bytes_before IS NOT NULL AND bytes_after IS NOT NULL"
+            "SELECT COUNT(*) n, COALESCE(SUM(saved_bytes),0) s FROM reclaimed_ledger "
+            "WHERE reverted_at IS NULL"
         ).fetchone()
         return {
             "files": row["n"],
@@ -3023,11 +3026,13 @@ class Handler(BaseHTTPRequestHandler):
                     w["preset"] = jr["preset"]
                     w["tune"] = jr["tune"]
 
+            vddb.backfill_reclaimed_ledger(c)
+            c.commit()
             cum = c.execute(
                 "SELECT COUNT(*) AS cnt, "
-                "COALESCE(SUM(COALESCE(orig_bytes, bytes_before)), 0) AS orig, "
-                "COALESCE(SUM(COALESCE(save_bytes, COALESCE(orig_bytes, bytes_before) - COALESCE(new_bytes, bytes_after))), 0) AS saved "
-                "FROM jobs WHERE state IN ('completed', 'done')"
+                "COALESCE(SUM(bytes_before), 0) AS orig, "
+                "COALESCE(SUM(saved_bytes), 0) AS saved "
+                "FROM reclaimed_ledger WHERE reverted_at IS NULL"
             ).fetchone()
             pend = c.execute(
                 "SELECT COUNT(*) AS cnt, "

@@ -2347,6 +2347,25 @@ def swap_job(conn: sqlite3.Connection, job_id: int) -> dict:
         )
         ref = _refresh_files_row_after_swap(conn, orig_path, target_path, staged_size, now)
         _record_original_backup(conn, str(backup_path), job_id, str(orig_path))
+        # Persistent savings ledger, in the same transaction as state='completed'.
+        ledger_before = job.get("orig_bytes")
+        if ledger_before is None:
+            ledger_before = job.get("bytes_before")
+        if ledger_before is None:
+            try:
+                ledger_before = backup_path.stat().st_size
+            except OSError:
+                ledger_before = None
+        if ledger_before is not None:
+            vddb.record_reclaimed(
+                conn,
+                job_id=job_id,
+                path=str(orig_path),
+                bytes_before=int(ledger_before),
+                bytes_after=int(staged_size),
+                preset=job.get("preset"),
+                swapped_at=now,
+            )
         vddb.record_stamp(
             conn, str(target_path), staged_size, new_mtime,
             algo_version=eff_algo,
@@ -2420,6 +2439,10 @@ def undo_job(conn: sqlite3.Connection, job_id: int) -> dict:
     )
     _mark_original_backup_removed(conn, str(backup_path), "reverted")
     vddb.add_event(conn, "encode_reverted", str(orig_path), json.dumps({"job_id": job_id}))
+    # Swaps made before the ledger existed are picked up from jobs/events first,
+    # then this swap is marked reverted so it stops counting toward savings.
+    vddb.backfill_reclaimed_ledger(conn)
+    vddb.mark_reclaimed_reverted(conn, job_id=job_id, path=str(orig_path), reverted_at=time.time())
     conn.commit()
     return {"ok": True, "job_id": job_id, "restored_path": str(orig_path)}
 
