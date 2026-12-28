@@ -275,9 +275,10 @@ HTML = r"""<!DOCTYPE html>
   .mismatch-list div { margin-top:2px; }
   .slot-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-bottom:10px; }
   .slot-btn.active { background:rgba(88,166,255,.22); border-color:var(--accent); color:var(--accent); font-weight:600; }
-  .path-box { display:grid; grid-template-columns:1fr; gap:6px; margin-top:12px; padding:10px; background:#0d1117; border:1px solid var(--border); border-radius:8px; font-size:12px; }
-  .path-row { display:flex; align-items:center; gap:8px; }
-  .path-row code { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
+  .path-box { display:grid; grid-template-columns:minmax(0, 1fr); gap:6px; margin-top:12px; padding:10px; background:#0d1117; border:1px solid var(--border); border-radius:8px; font-size:12px; min-width:0; max-width:100%; overflow:hidden; }
+  .path-row { display:flex; align-items:center; gap:8px; min-width:0; max-width:100%; overflow:hidden; }
+  .path-row > span, .path-row .btn { flex-shrink:0; }
+  .path-row code { flex:1 1 0; min-width:0; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left; color:var(--text); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
   .video-wrap { margin:12px 0; background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:10px; text-align:center; }
   .video-wrap video { width:100%; max-height:60vh; border-radius:6px; background:#000; }
   .maint-grid { display:flex; flex-wrap:wrap; gap:10px; margin-top:10px; }
@@ -295,6 +296,8 @@ HTML = r"""<!DOCTYPE html>
   .modal-bg[hidden] { display:none; }
   .modal { background:var(--card); border:1px solid var(--border); border-radius:12px; max-width:1280px; width:100%; max-height:92vh; overflow:auto; padding:18px; }
   .modal-head { display:flex; align-items:center; gap:10px; margin-bottom:12px; }
+  .modal-head > .btn { flex-shrink:0; }
+  #fm-title { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .frame-grid { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
   .frame-grid.single { grid-template-columns:1fr; }
   .frame-pane { background:#0d1117; border:1px solid var(--border); border-radius:8px; padding:8px; text-align:center; }
@@ -509,8 +512,8 @@ HTML = r"""<!DOCTYPE html>
       <div class="frame-pane" id="fm-pane-after"><div class="label muted">NEW ENCODE (After)</div><img id="fm-img-after" alt="Encoded frame"></div>
     </div>
     <div class="path-box" id="fm-paths">
-      <div class="path-row"><span class="muted" style="min-width:68px">Original:</span><code id="fm-orig-path"></code><button class="btn small" id="fm-copy-orig">Copy</button></div>
-      <div class="path-row"><span class="muted" style="min-width:68px">Staged:</span><code id="fm-staged-path"></code><button class="btn small" id="fm-copy-staged">Copy</button></div>
+      <div class="path-row"><span class="muted" style="min-width:68px">Original:</span><code id="fm-orig-path"><bdi></bdi></code><button class="btn small" id="fm-copy-orig">Copy</button></div>
+      <div class="path-row"><span class="muted" style="min-width:68px">Staged:</span><code id="fm-staged-path"><bdi></bdi></code><button class="btn small" id="fm-copy-staged">Copy</button></div>
     </div>
     <div style="display:flex;align-items:center;gap:10px;margin-top:12px" id="fm-footer-actions">
       <span class="muted" id="fm-size-info"></span>
@@ -1617,9 +1620,10 @@ function openFrameModal(jobId){
   if (!j) return;
   ENC.modalJob = j;
   $("fm-title").textContent = "Original vs. New — " + j.name;
+  $("fm-title").title = "Original vs. New — " + j.name;
   $("fm-vmaf").innerHTML = vmafChip("Mean", j.vmaf_mean, 94) + vmafChip("p5", j.vmaf_p5, 88) + vmafChip("Min", j.vmaf_min, 85);
-  $("fm-orig-path").textContent = j.path || "";
-  $("fm-staged-path").textContent = j.staged_path || "(not staged)";
+  setModalPath("fm-orig-path", j.path || "");
+  setModalPath("fm-staged-path", j.staged_path || "(not staged)");
   $("fm-size-info").innerHTML = fmtBytes(j.orig_bytes) + " → <strong>" + fmtBytes(j.new_bytes) + "</strong>"
     + (j.save_bytes != null ? ' (<span class="green">−' + fmtBytes(j.save_bytes) + " / " + Number(j.save_pct || 0).toFixed(1) + "%</span>)" : "");
   $("fm-video-wrap").hidden = true;
@@ -1676,6 +1680,12 @@ $("fm-play-clip").onclick = async () => {
     btn.textContent = "▶ Play 10s Side-by-Side Video Clip";
   }
 };
+// Left-truncate (direction:rtl) like Active Workers; <bdi> keeps a leading "/" in place.
+function setModalPath(id, p){
+  const el = $(id);
+  el.innerHTML = "<bdi>" + esc(p) + "</bdi>";
+  el.title = p;
+}
 $("fm-copy-orig").onclick = () => {
   navigator.clipboard.writeText($("fm-orig-path").textContent).then(() => toast("Copied original path"));
 };
