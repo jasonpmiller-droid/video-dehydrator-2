@@ -247,7 +247,10 @@ HTML = r"""<!DOCTYPE html>
     cursor: help;
   }
   /* Settings save controls now live in the fixed footer (#footer-settings). */
-  .settings-save-bar .muted { font-size: 12px; }
+  .settings-save-note { font-size:14px; line-height:1.45; color:var(--text); background:var(--card); border:1px solid var(--border); border-left:3px solid var(--accent); border-radius:8px; padding:10px 12px; margin:0 0 6px; }
+  .settings-save-note p { margin:0; }
+  .settings-save-note p + p { margin-top:4px; color:var(--muted); }
+  .settings-save-note p:empty { display:none; }
   .settings label[title] {
     width: fit-content;
   }
@@ -698,6 +701,10 @@ HTML = r"""<!DOCTYPE html>
 
 <section id="tab-settings" hidden>
   <div class="settings" style="max-width:900px">
+    <div class="settings-save-note" id="settings-save-note">
+      <p>Budget changes apply on the next scan. The previous config is kept as <span class="mono">config.toml.bak</span>.</p>
+      <p id="cfg-note"></p>
+    </div>
     <label title="Folders the scanner walks for video files. Each path must exist on this host (NFS mounts are fine). One folder per line.">Media roots (one per line)</label>
     <textarea id="cfg-roots"></textarea>
     <label title="Folders the scanner skips. A bare name matches any folder with that name; a path containing / is relative to a root or absolute. Hidden folders (starting with .) are always skipped. One per line.">Ignore folders</label>
@@ -875,8 +882,6 @@ HTML = r"""<!DOCTYPE html>
     <button data-tab="settings">Settings</button>
   </nav>
   <div class="footer-actions settings-save-bar" id="footer-settings" hidden>
-    <span class="muted">Budget changes apply on the next scan. The previous config is kept as config.toml.bak.</span>
-    <span class="muted" id="cfg-note"></span>
     <button class="btn primary" id="cfg-save" title="Write these settings to config.toml. The previous file is kept as config.toml.bak. Budget changes apply on the next scan.">Save settings</button>
   </div>
   <div class="footer-actions" id="footer-encoding" hidden>
