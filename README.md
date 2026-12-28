@@ -29,7 +29,7 @@ flowchart LR
         ENC["vd-encode --daemon<br/>(sustain daemon)"]
         WEB["vd-web<br/>(UI + JSON API)"]
         CFG["config.toml"]
-        FLAGS["work/worker-paused<br/>work/job-cancel/cancel-&lt;id&gt;"]
+        FLAGS["work/worker-paused<br/>work/worker-draining<br/>work/job-cancel/cancel-&lt;id&gt;"]
         STAGE["staging dir<br/>(local SSD)"]
     end
     BROWSER([Browser])

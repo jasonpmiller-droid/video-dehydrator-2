@@ -26,8 +26,9 @@ Started by `launchd` or `systemd` at boot and kept alive. Its supervisor thread 
 
 - reloads `config.toml` when it changes (worker-pool sizes excepted);
 - watches `work/worker-paused`; while it exists the daemon claims no jobs, asks active jobs to stop cleanly, and reports `paused`;
+- watches `work/worker-draining`; while it exists and the worker is not paused, the daemon claims no new jobs and lets active encodes finish (including checks, VMAF, and swap). When no jobs remain active it replaces the drain flag with `work/worker-paused`;
 - watches `work/job-cancel/cancel-<id>` and stops only that active job;
-- runs the rolling auto-queue top-up about every 15 seconds and right after a job finishes, when `auto_queue.enabled` is true and the daemon is not paused.
+- runs the rolling auto-queue top-up about every 15 seconds and right after a job finishes, when `auto_queue.enabled` is true and the daemon is not paused or draining.
 
 Worker slots (`max_workers`, 1–4) each loop: claim the next queued job, run it through `encode.process_job()`, repeat. When nothing is queued the daemon stays up and polls about every 2.5 seconds (`listening`). If the staging cap or minimum free space is hit, it reports `paused_cap` and keeps waiting.
 
@@ -49,7 +50,7 @@ On startup the daemon reconciles jobs left `running` by a crashed worker. On a f
 - Serves a single-page UI (tabs: **Candidates**, **Folders**, **Encoding**, **History**, **Settings**) and a JSON API from Python's `ThreadingHTTPServer`.
 - Reads the database for display and writes the user's intent: queue/unqueue, priority, skips, approve/reject/undo, settings, maintenance.
 - Writes `config.toml` on save, keeping the previous file as `config.toml.bak`.
-- Writes or removes `work/worker-paused` for Stop/Start, and creates `work/job-cancel/cancel-<id>` to cancel one active job.
+- Writes or removes `work/worker-paused` for Stop/Start, writes or removes `work/worker-draining` for Finish & Stop / Keep Running, and creates `work/job-cancel/cancel-<id>` to cancel one active job.
 - Starts `vd-scan` as a detached subprocess for **Scan Now** (refused with 409 if `scan.lock` is held).
 - Runs bulk approve in a background thread inside the web process, because approving is a file swap, not an encode.
 - Has no watchdog and does not start or stop `vd-encode`. The UI can be restarted or stopped without affecting scanning or encoding.
@@ -71,7 +72,8 @@ The web UI is a view and a control panel. If the design were scaled out, many UI
 | `vd.db` tables `files`, `decisions`, `analysis_stamps` | `vd-scan`, and `vd-encode` after swaps | `vd-encode` (auto-queue), `vd-web` | Library inventory and verdicts. |
 | `vd.db` table `jobs` | `vd-web` (manual queue, priority, cancel of queued jobs), `vd-encode` (auto-queue, claiming, progress, results) | all | The queue and job lifecycle. |
 | `config.toml` | `vd-web` (Settings save) or a human | all | Settings. The daemon hot-reloads it. |
-| `work/worker-paused` | `vd-web` Stop creates it, Start removes it | `vd-encode --daemon` (~1 s) | Persistent pause. Survives daemon restarts. |
+| `work/worker-paused` | `vd-web` Stop creates it, Start removes it; a completed drain also creates it | `vd-encode --daemon` (~1 s) | Persistent pause. Survives daemon restarts. Immediate Stop also cancels a drain. |
+| `work/worker-draining` | `vd-web` Finish & Stop creates it; Keep Running, Start, Stop, or completion removes it | `vd-encode --daemon` (~1 s) | Stop claiming new jobs while active encodes finish, then pause. Survives daemon restarts. Pause wins if both flags exist. |
 | `work/job-cancel/cancel-<id>` | `vd-web` cancel of an active job | `vd-encode --daemon` (~1 s) | Cancel one job without pausing the daemon. Removed by the daemon when the job ends, or dropped if stale. |
 | `encode.lock`, `scan.lock` | the owning process | `vd-web` (to report online/running) | Single-instance locks (`fcntl.flock`). |
 
@@ -186,8 +188,10 @@ All `POST` and `DELETE` requests must include `X-VD-Request: 1`, or they receive
 | `/api/config` | Save settings to `config.toml`. |
 | `/api/auto-queue/run` | One manual auto-queue pass; respects every gate except the master `enabled` toggle. |
 | `/api/purge-deleted` | Purge soft-deleted database rows. |
-| `/api/encode/start` | Clear `work/worker-paused` (resume). |
-| `/api/encode/stop` | Create `work/worker-paused` (pause). |
+| `/api/encode/start` | Clear `work/worker-paused` and `work/worker-draining` (resume). |
+| `/api/encode/stop` | Create `work/worker-paused` (immediate pause) and clear drain. |
+| `/api/encode/drain` | Create `work/worker-draining` (finish current jobs, then pause). If nothing is active, pause immediately. |
+| `/api/encode/drain/cancel` | Remove `work/worker-draining` and resume claiming, unless already paused. |
 | `/api/jobs/<id>/approve` | Swap an awaiting-review job. |
 | `/api/jobs/<id>/reject` | Reject (optionally also skip the file). |
 | `/api/jobs/<id>/undo` | Undo a completed swap. |
