@@ -1443,8 +1443,11 @@ function renderEncodeStatus(st){
       + '<div class="active-stats" style="margin-top:2px">'+idleStats.join("")+'</div>';
   }
 
-  $("enc-start").disabled = !!w.running;
-  $("enc-stop").disabled = !w.running;
+  // The always-on vd-encode daemon stays alive (lock held, w.running) while
+  // paused, so Start must be enabled whenever the worker is paused.
+  const isPaused = wPaused || !!w.paused;
+  $("enc-start").disabled = !!w.running && !isPaused;
+  $("enc-stop").disabled = !w.running || isPaused;
 
   const bb = $("bulk-banner");
   if (ba.running) {
@@ -3016,6 +3019,8 @@ class Handler(BaseHTTPRequestHandler):
             st_row = c.execute("SELECT * FROM encode_status WHERE id = 1").fetchone()
             w = dict(st_row) if st_row else {}
             w["running"] = running
+            # Persisted Stop Worker flag; the daemon stays alive while paused.
+            w["paused"] = worker_is_paused(self.db_path)
             if not running and w.get("state") in ("running", "starting"):
                 w["state"] = "dead"
                 w["stage"] = "dead"
