@@ -50,7 +50,7 @@ On startup the daemon reconciles jobs left `running` by a crashed worker. On a f
 - Serves a single-page UI (tabs: **Candidates**, **Folders**, **Encoding**, **History**, **Settings**) and a JSON API from Python's `ThreadingHTTPServer`.
 - Reads the database for display and writes the user's intent: queue/unqueue, priority, skips, approve/reject/undo, settings, maintenance.
 - Writes `config.toml` on save, keeping the previous file as `config.toml.bak`.
-- Writes or removes `work/worker-paused` for Stop/Start, writes or removes `work/worker-draining` for Finish & Stop / Keep Running, and creates `work/job-cancel/cancel-<id>` to cancel one active job.
+- Writes or removes `work/worker-paused` for Stop/Start (Encoding **Start Worker** and header **Start Encode**), writes or removes `work/worker-draining` for Finish & Stop / Keep Running, and creates `work/job-cancel/cancel-<id>` to cancel one active job. Header **Start Encode** uses the same `/api/encode/start` resume path as **Start Worker**.
 - Starts `vd-scan` as a detached subprocess for **Scan Now** (refused with 409 if `scan.lock` is held).
 - Runs bulk approve in a background thread inside the web process, because approving is a file swap, not an encode.
 - Has no watchdog and does not start or stop `vd-encode`. The UI can be restarted or stopped without affecting scanning or encoding.
