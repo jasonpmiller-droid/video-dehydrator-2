@@ -81,12 +81,17 @@ def main() -> int:
     db_path = Path(args.db or vdcfg.get(cfg, "paths", "db", str(VD_HOME / "vd.db")))
     lock_path = db_path.parent / "encode.lock"
 
-    lock_fh = open(lock_path, "w")
+    # Open without truncating: a second instance must not wipe the running
+    # worker's PID from encode.lock. Record our PID only after we hold the lock.
+    lock_fh = open(lock_path, "a+")
     try:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        lock_fh.close()
         print("vd-encode: another worker is already running", file=sys.stderr, flush=True)
         return 2
+    lock_fh.seek(0)
+    lock_fh.truncate()
     lock_fh.write(f"{os.getpid()}\n")
     lock_fh.flush()
 

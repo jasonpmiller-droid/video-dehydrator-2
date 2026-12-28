@@ -8,6 +8,9 @@ priority, edit config.toml. It never touches media files and never encodes.
 from __future__ import annotations
 
 import argparse
+import ipaddress
+import socket
+import traceback
 import fcntl
 import json
 import os
@@ -782,7 +785,7 @@ HTML = r"""<!DOCTYPE html>
       <div><label title="Length of each VMAF sample window, in seconds.">VMAF sample sec</label><input id="cfg-enc-vsec" type="number" min="2" max="60" step="1"></div>
     </div>
     <div class="row">
-      <div style="flex:2"><label title="Local folder where encodes are written before review or swap. Keep this on this host's local disk, not on NFS.">Staging directory</label><input id="cfg-enc-sdir" type="text"></div>
+      <div style="flex:2"><label title="Local folder where encodes are written before review or swap. Keep this on this host's local disk, not on NFS.">Staging directory</label><input id="cfg-enc-sdir" type="text" readonly disabled><div class="muted" style="font-size:12px">Read-only here; edit <code>staging_dir</code> in <code>config.toml</code>.</div></div>
       <div><label title="Maximum disk space, in GB, that staged encodes may use. New jobs wait if staging would exceed this cap.">Staging cap (GB)</label><input id="cfg-enc-scap" type="number" min="10" step="10"></div>
       <div><label title="Stop starting new encodes if free space on the staging disk falls below this many GB.">Min free SSD (GB)</label><input id="cfg-enc-mfree" type="number" min="5" step="5"></div>
       <div><label title="If an encode makes no progress for this many seconds, it is treated as stalled and stopped.">Stall timeout (sec)</label><input id="cfg-enc-stall" type="number" min="60" step="30"></div>
@@ -2465,7 +2468,6 @@ $("cfg-save").onclick = async () => {
       vmaf_sample_sec: Number($("cfg-enc-vsec").value),
       vmaf_min_mean: Number($("cfg-enc-vmean").value),
       vmaf_min_p5: Number($("cfg-enc-vp5").value),
-      staging_dir: $("cfg-enc-sdir").value.trim(),
       staging_cap_gb: Number($("cfg-enc-scap").value),
       min_free_gb: Number($("cfg-enc-mfree").value),
       stall_timeout_sec: Number($("cfg-enc-stall").value),
@@ -2584,13 +2586,277 @@ def _short(path: str, roots: list[str]) -> str:
     return path
 
 
+
+# ---------- request hardening ----------
+SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Content-Security-Policy",
+     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+     "img-src 'self' data: blob:; media-src 'self' blob:; frame-ancestors 'none'"),
+)
+
+MAX_CONCURRENT_REQUESTS = 64
+HEAVY_MEDIA_SLOTS = threading.BoundedSemaphore(4)
+MAX_PREVIEW_CLIPS_PER_JOB = 20
+STAGING_USAGE_TTL_SEC = 5.0
+
+_STAGING_CACHE_LOCK = threading.Lock()
+_STAGING_CACHE: dict = {"key": None, "at": 0.0, "value": None}
+
+
+def cached_staging_usage(staging_dir, cap_gb, min_free_gb) -> dict:
+    """staging_usage() walks the whole staging tree; cache it briefly for status polls."""
+    key = (str(staging_dir), cap_gb, min_free_gb)
+    now = time.monotonic()
+    with _STAGING_CACHE_LOCK:
+        if (_STAGING_CACHE["key"] == key and _STAGING_CACHE["value"] is not None
+                and now - _STAGING_CACHE["at"] < STAGING_USAGE_TTL_SEC):
+            return dict(_STAGING_CACHE["value"])
+    value = vdenc.staging_usage(staging_dir, cap_gb, min_free_gb)
+    with _STAGING_CACHE_LOCK:
+        _STAGING_CACHE.update({"key": key, "at": time.monotonic(), "value": dict(value)})
+    return dict(value)
+
+
+def _norm_host(name: str) -> str:
+    return str(name or "").strip().strip(".").lower()
+
+
+def split_host_header(value: str) -> tuple[str, str | None] | None:
+    """Split a Host header into (hostname, port). Returns None if malformed."""
+    v = (value or "").strip()
+    if not v or any(ch in v for ch in " /\\\\@?#"):
+        return None
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return None
+        host = v[1:end]
+        rest = v[end + 1:]
+        if rest == "":
+            return host, None
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, rest[1:]
+        return None
+    if v.count(":") == 1:
+        host, port = v.rsplit(":", 1)
+        if not host or (port and not port.isdigit()):
+            return None
+        return host, (port or None)
+    if ":" in v:
+        # Bare IPv6 literal without brackets (non-standard but harmless).
+        return v, None
+    return v, None
+
+
+def _local_host_names() -> set[str]:
+    names: set[str] = {"localhost"}
+    raw: list[str] = []
+    try:
+        raw.append(socket.gethostname())
+    except OSError:
+        pass
+    try:
+        raw.append(socket.getfqdn())
+    except OSError:
+        pass
+    domains: list[str] = []
+    try:
+        for line in Path("/etc/resolv.conf").read_text(errors="replace").splitlines():
+            parts = line.split("#", 1)[0].split()
+            if len(parts) >= 2 and parts[0] in ("domain", "search"):
+                domains.extend(parts[1:])
+    except OSError:
+        pass
+    for h in raw:
+        h = _norm_host(h)
+        if not h:
+            continue
+        names.add(h)
+        short = h.split(".", 1)[0]
+        if not short:
+            continue
+        names.add(short)
+        names.add(short + ".local")
+        for d in domains:
+            d = _norm_host(d)
+            if d:
+                names.add(short + "." + d)
+    return names
+
+
+def _is_allowed_ip_literal(host: str) -> bool | None:
+    """True/False if host is an IP literal; None if it is a name."""
+    h = host.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local:
+        return True
+    if isinstance(ip, ipaddress.IPv4Address):
+        return any(ip in ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+    return ip in ipaddress.ip_network("fc00::/7")
+
+
+def host_allowed(host: str, cfg: dict) -> bool:
+    h = _norm_host(host)
+    if not h:
+        return False
+    extra = (cfg.get("web", {}) or {}).get("allowed_hosts", []) or []
+    if isinstance(extra, str):
+        extra = [extra]
+    allowed_extra = {_norm_host(x) for x in extra if str(x).strip()}
+    if h in allowed_extra:
+        return True
+    lit = _is_allowed_ip_literal(h)
+    if lit is not None:
+        return lit
+    return h in _local_host_names()
+
+
+FORBIDDEN_ROOTS = {
+    "/", "/etc", "/usr", "/var", "/bin", "/sbin", "/boot", "/dev", "/proc", "/sys", "/root",
+    "/System", "/Library", "/Applications", "/private", "/home", "/Users",
+}
+
+
+def validate_media_root(r: str, label: str = "root") -> str:
+    """Return a cleaned media root or raise ApiError. Must be an existing real directory,
+    not a symlink, and not a system/home directory."""
+    r = str(r).strip()
+    if not r.startswith("/"):
+        raise ApiError(400, label + " must be an absolute path: " + r)
+    if "\n" in r or '"' in r or "\\" in r or "\x00" in r:
+        raise ApiError(400, "invalid character in " + label + " path")
+    clean = os.path.normpath(r)
+    if clean != "/":
+        clean = clean.rstrip("/")
+    forbidden = set(FORBIDDEN_ROOTS)
+    try:
+        forbidden.add(os.path.normpath(os.path.expanduser("~")))
+    except Exception:
+        pass
+    real = os.path.realpath(clean)
+    if clean in forbidden or real in forbidden:
+        raise ApiError(400, label + " may not be a system or home directory: " + r)
+    if os.path.islink(clean):
+        raise ApiError(400, label + " must not be a symlink: " + r)
+    if not os.path.isdir(clean):
+        raise ApiError(400, label + " must be an existing directory: " + r)
+    return clean
+
+
+def _within(child: str, parent: str) -> bool:
+    try:
+        return os.path.commonpath([child, parent]) == parent
+    except ValueError:
+        return False
+
+
+def safe_job_file(staging_dir, job_id: int, name_or_path) -> Path | None:
+    """Return the path if it is a real regular file inside <staging_dir>/<job_id>/ (no symlinks)."""
+    job_dir = Path(staging_dir) / str(int(job_id))
+    cand = Path(name_or_path)
+    if not cand.is_absolute():
+        cand = job_dir / cand
+    try:
+        if job_dir.is_symlink() or cand.is_symlink():
+            return None
+        real_job = os.path.realpath(job_dir)
+        real = os.path.realpath(cand)
+        if real == real_job or not _within(real, real_job):
+            return None
+        if not os.path.isfile(real) or os.path.islink(real):
+            return None
+    except OSError:
+        return None
+    return Path(real)
+
+
+def prune_preview_clips(work_dir: Path, keep: int = MAX_PREVIEW_CLIPS_PER_JOB, protect: str | None = None) -> None:
+    """Keep at most `keep` cached preview clips per job, removing the oldest first."""
+    try:
+        clips = [p for p in work_dir.glob("preview_*.mp4") if p.is_file() and not p.is_symlink()]
+        if len(clips) <= keep:
+            return
+        clips.sort(key=lambda p: p.stat().st_mtime)
+        excess = len(clips) - keep
+        for p in clips:
+            if excess <= 0:
+                break
+            if protect and p.name == protect:
+                continue
+            try:
+                p.unlink()
+                m = p.with_suffix(".sync")
+                if m.exists() and not m.is_symlink():
+                    m.unlink()
+            except OSError:
+                pass
+            excess -= 1
+    except OSError:
+        pass
+
+
 class Handler(BaseHTTPRequestHandler):
     db_path = ""
     config_path = ""
     server_version = "vd-web/2"
+    timeout = 30  # seconds; drop stalled clients
 
     def log_message(self, fmt, *args):
         pass
+
+    def end_headers(self):
+        for k, v in SECURITY_HEADERS:
+            self.send_header(k, v)
+        super().end_headers()
+
+    def _check_host(self, write: bool) -> bool:
+        """Reject DNS-rebinding / cross-site requests. Sends 403 and returns False if rejected."""
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1:
+            self._json({"error": "missing or duplicate Host header"}, 403)
+            return False
+        parsed = split_host_header(hosts[0])
+        try:
+            cfg = self._cfg()
+        except Exception:
+            cfg = {}
+        if parsed is None or not host_allowed(parsed[0], cfg):
+            self._json({"error": "Host not allowed"}, 403)
+            return False
+        if write:
+            origin = self.headers.get("Origin")
+            if origin is not None:
+                ok = False
+                try:
+                    o = urlparse(origin.strip())
+                    if o.scheme in ("http", "https") and o.hostname:
+                        oh = _norm_host(o.hostname)
+                        hh = _norm_host(parsed[0])
+                        ok = oh == hh
+                        if ok and parsed[1] is not None:
+                            oport = o.port or (443 if o.scheme == "https" else 80)
+                            ok = str(oport) == str(int(parsed[1]))
+                except ValueError:
+                    ok = False
+                if not ok:
+                    self._json({"error": "Origin does not match Host"}, 403)
+                    return False
+        return True
+
+    def _server_error(self, e: Exception) -> None:
+        traceback.print_exc()
+        try:
+            self._json({"error": "Internal server error"}, 500)
+        except Exception:
+            pass
 
     # ---------- plumbing ----------
     def _send(self, code, body, ctype="application/json"):
@@ -2635,6 +2901,8 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self):
+        if not self._check_host(write=False):
+            return
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         try:
@@ -2701,9 +2969,11 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as e:
             self._json({"error": e.msg}, e.code)
         except Exception as e:
-            self._json({"error": type(e).__name__ + ": " + str(e)}, 500)
+            self._server_error(e)
 
     def do_DELETE(self):
+        if not self._check_host(write=True):
+            return
         parsed = urlparse(self.path)
         if self.headers.get("X-VD-Request") != "1":
             self._json({"error": "missing X-VD-Request header"}, 403)
@@ -2717,9 +2987,11 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as e:
             self._json({"error": e.msg}, e.code)
         except Exception as e:
-            self._json({"error": type(e).__name__ + ": " + str(e)}, 500)
+            self._server_error(e)
 
     def do_POST(self):
+        if not self._check_host(write=True):
+            return
         parsed = urlparse(self.path)
         # Custom header: cross-site browser requests would need a CORS preflight.
         if self.headers.get("X-VD-Request") != "1":
@@ -2776,7 +3048,7 @@ class Handler(BaseHTTPRequestHandler):
         except ApiError as e:
             self._json({"error": e.msg}, e.code)
         except Exception as e:
-            self._json({"error": type(e).__name__ + ": " + str(e)}, 500)
+            self._server_error(e)
 
     def _scan_err_tail(self, started_at):
         """Best-effort last error line from scan.err (for scans before last_error existed)."""
@@ -3037,6 +3309,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---------- encoding & jobs ----------
     def api_probe_tracks(self, qs):
+        if not HEAVY_MEDIA_SLOTS.acquire(timeout=30):
+            raise ApiError(503, "too many media probes in progress; try again shortly")
+        try:
+            return self._api_probe_tracks(qs)
+        finally:
+            HEAVY_MEDIA_SLOTS.release()
+
+    def _api_probe_tracks(self, qs):
         path = (qs.get("path") or [""])[0].strip()
         if not path:
             raise ApiError(400, "path is required")
@@ -3050,17 +3330,24 @@ class Handler(BaseHTTPRequestHandler):
             ).fetchone()
         finally:
             c.close()
-        allowed = frow is not None
-        if not allowed:
-            rp = os.path.realpath(path)
-            for root in (cfg.get("scan", {}).get("roots") or []):
-                rr = os.path.realpath(str(root))
-                if rp == rr or rp.startswith(rr.rstrip("/") + "/"):
-                    allowed = True
-                    break
-        if not allowed:
-            raise ApiError(403, "path is not in scanned library")
-        if not os.path.isfile(path):
+        # Only real regular files that resolve inside a configured media root.
+        # A symlink inside a root that points outside it is rejected.
+        if not os.path.isabs(path) or "\x00" in path:
+            raise ApiError(400, "path must be absolute")
+        rp = os.path.realpath(path)
+        inside = False
+        for root in (cfg.get("scan", {}).get("roots") or []):
+            rr = os.path.realpath(str(root))
+            if rr and rr != "/" and _within(rp, rr) and rp != rr:
+                inside = True
+                break
+            if rr == "/" and os.path.isfile(rp):
+                # Root '/' is never accepted from the web UI; only honor it if set on disk.
+                inside = True
+                break
+        if not inside:
+            raise ApiError(403, "path is not inside a configured media root")
+        if not os.path.isfile(rp):
             raise ApiError(404, "media file not found on disk")
 
         ffprobe_bin = vdplat.tool_from_config(cfg, "ffprobe")
@@ -3279,7 +3566,7 @@ class Handler(BaseHTTPRequestHandler):
             c.close()
 
         telemetry = vdenc.read_system_telemetry()
-        staging = vdenc.staging_usage(
+        staging = cached_staging_usage(
             enc_cfg["staging_dir"], enc_cfg["staging_cap_gb"], enc_cfg["min_free_gb"]
         )
         with BULK_LOCK:
@@ -3429,21 +3716,29 @@ class Handler(BaseHTTPRequestHandler):
         if slot not in vdenc.FRAME_SLOTS or side not in ("before", "after"):
             raise ApiError(400, "invalid frame slot or side")
         enc_cfg = encode_config(self._cfg())
-        cand = Path(enc_cfg["staging_dir"]) / str(job_id) / f"{slot}_{side}.png"
-        fpath: Path | None = cand if cand.exists() else None
+        staging_dir = enc_cfg["staging_dir"]
+        fpath = safe_job_file(staging_dir, job_id, f"{slot}_{side}.png")
         if fpath is None and slot == "worst":
             c = self._conn()
             row = c.execute("SELECT worst_before_png, worst_after_png FROM jobs WHERE id = ?", (job_id,)).fetchone()
             c.close()
             if row:
                 raw = row["worst_before_png"] if side == "before" else row["worst_after_png"]
-                if raw and raw.endswith(".png") and os.path.exists(raw):
-                    fpath = Path(raw)
-        if fpath is None or not fpath.exists():
+                if raw and raw.endswith(".png"):
+                    fpath = safe_job_file(staging_dir, job_id, raw)
+        if fpath is None:
             raise ApiError(404, "frame image not found")
         self._send(200, fpath.read_bytes(), "image/png")
 
     def api_job_preview_clip(self, job_id: int, body: dict):
+        if not HEAVY_MEDIA_SLOTS.acquire(timeout=30):
+            raise ApiError(503, "too many preview requests in progress; try again shortly")
+        try:
+            return self._api_job_preview_clip(job_id, body)
+        finally:
+            HEAVY_MEDIA_SLOTS.release()
+
+    def _api_job_preview_clip(self, job_id: int, body: dict):
         cfg = self._cfg()
         enc_cfg = encode_config(cfg)
         ffmpeg_bin = vdplat.tool_from_config(cfg, "ffmpeg")
@@ -3467,7 +3762,7 @@ class Handler(BaseHTTPRequestHandler):
         if not dst or not os.path.exists(dst):
             # Staged encode was removed (failed checks delete it). Serve the small
             # preview clip that was saved before deletion, if there is one.
-            saved = sorted(pth for pth in work_dir.glob("preview_*.mp4") if pth.is_file() and pth.stat().st_size > 1024) if work_dir.is_dir() else []
+            saved = sorted(pth for pth in work_dir.glob("preview_*.mp4") if safe_job_file(enc_cfg["staging_dir"], job_id, pth.name) and pth.stat().st_size > 1024) if work_dir.is_dir() and not work_dir.is_symlink() else []
             if not saved:
                 raise ApiError(404, "staged encode file not found and no saved preview clip")
             def _pts(pth: Path) -> float:
@@ -3487,7 +3782,10 @@ class Handler(BaseHTTPRequestHandler):
                 "url": f"/api/jobs/{job_id}/preview/{out_path.name}",
                 "saved": True,
             }
+        if work_dir.is_symlink():
+            raise ApiError(403, "job staging folder is a symlink")
         out_path = vdenc.generate_preview_clip(ffmpeg_bin, src, dst, ts, work_dir, duration=10.0)
+        prune_preview_clips(work_dir, protect=out_path.name)
         return {
             "ok": True,
             "job_id": job_id,
@@ -3500,8 +3798,8 @@ class Handler(BaseHTTPRequestHandler):
         if not re.match(r"^preview_\d+\.mp4$", filename):
             raise ApiError(400, "invalid preview filename")
         enc_cfg = encode_config(self._cfg())
-        fpath = Path(enc_cfg["staging_dir"]) / str(job_id) / filename
-        if not fpath.exists() or not fpath.is_file():
+        fpath = safe_job_file(enc_cfg["staging_dir"], job_id, filename)
+        if fpath is None:
             raise ApiError(404, "preview clip not found")
         file_size = fpath.stat().st_size
         range_hdr = self.headers.get("Range")
@@ -4072,12 +4370,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "roots must be a non-empty list")
             clean = []
             for r in roots:
-                r = str(r).strip()
-                if not r.startswith("/"):
-                    raise ApiError(400, "root must be an absolute path: " + r)
-                if "\n" in r or '"' in r or "\\" in r:
-                    raise ApiError(400, "invalid character in root path")
-                clean.append(r.rstrip("/") or "/")
+                clean.append(validate_media_root(r, "root"))
             updates["scan"]["roots"] = clean
         if "ignore_dirs" in scan:
             ig = scan["ignore_dirs"]
@@ -4177,11 +4470,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "invalid character in keep_languages")
             kl_parts = [p.strip().lower() for p in kl_raw.split(",") if p.strip()]
             updates["encode"]["keep_languages"] = ",".join(kl_parts) if kl_parts else "eng,spa,und"
-        if "staging_dir" in enc:
-            sd = str(enc["staging_dir"]).strip()
-            if not sd.startswith("/") or "\n" in sd or '"' in sd:
-                raise ApiError(400, "staging_dir must be an absolute path")
-            updates["encode"]["staging_dir"] = sd
+        # encode.staging_dir is intentionally not web-editable: it decides where
+        # staged files live and what maintenance reset cleans up. Edit config.toml.
         for key, lo, hi, cast in (
             ("algo_version", 1, 1000, int),
             ("vt_h265_q", 1, 100, int),
@@ -4291,9 +4581,7 @@ class Handler(BaseHTTPRequestHandler):
                     r = str(r).strip()
                     if not r:
                         continue
-                    if not r.startswith("/") or '"' in r or "\\" in r:
-                        raise ApiError(400, "auto-queue root must be an absolute path: " + r)
-                    clean_r.append(r.rstrip("/") or "/")
+                    clean_r.append(validate_media_root(r, "auto-queue root"))
                 aqu["roots"] = clean_r
             if "preset" in aq_in:
                 pr = str(aq_in["preset"] or "").strip()
@@ -4314,11 +4602,27 @@ class Handler(BaseHTTPRequestHandler):
                 tomllib.loads(new_text)
             except tomllib.TOMLDecodeError as e:
                 raise ApiError(500, "refusing to write invalid config: " + str(e))
-            path.with_name(path.name + ".bak").write_text(text)
+            bak = path.with_name(path.name + ".bak")
+            _write_private(bak, text)
             tmp = path.with_name(path.name + ".tmp")
-            tmp.write_text(new_text)
+            _write_private(tmp, new_text)
             os.replace(tmp, path)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
         return {"ok": True, "message": "Settings saved", "config": self.api_config_get()}
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Write text to path with mode 0600 (config may reference private paths)."""
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def _toml_value(v) -> str:
@@ -4441,7 +4745,9 @@ def main():
 
     cfg = load_config(args.config)
     db_path = cfg.get("paths", {}).get("db", str(VD_HOME / "vd.db"))
-    host = args.host or cfg.get("web", {}).get("host", "0.0.0.0")
+    web_cfg = cfg.get("web", {}) or {}
+    # 'bind' is the documented key; 'host' is accepted for older configs.
+    host = args.host or web_cfg.get("bind") or web_cfg.get("host") or "127.0.0.1"
     port = args.port or cfg.get("web", {}).get("port", 8090)
 
     # Ensure additive migrations (jobs.priority, skips.kind, scan_status) exist.
@@ -4454,6 +4760,34 @@ def main():
     class ReuseHTTPServer(ThreadingHTTPServer):
         allow_reuse_address = True
         daemon_threads = True
+
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self._slots = threading.BoundedSemaphore(MAX_CONCURRENT_REQUESTS)
+
+        def process_request(self, request, client_address):
+            if not self._slots.acquire(blocking=False):
+                try:
+                    request.settimeout(5)
+                    request.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n"
+                        b"Content-Length: 0\r\nX-Content-Type-Options: nosniff\r\n\r\n"
+                    )
+                except OSError:
+                    pass
+                self.shutdown_request(request)
+                return
+            try:
+                super().process_request(request, client_address)
+            except Exception:
+                self._slots.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._slots.release()
 
     server = ReuseHTTPServer((host, port), Handler)
     print("vd-web listening on " + str(host) + ":" + str(port) + " (db=" + str(db_path) + ")", flush=True)

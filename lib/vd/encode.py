@@ -35,6 +35,48 @@ except Exception:
     vdthermal = None
 
 
+# Input protocols ffmpeg/ffprobe may use. Media is always a local file (or pipe),
+# so playlists/manifests cannot make the tools open network URLs (e.g. HLS, http).
+MEDIA_PROTOCOL_WHITELIST = ("-protocol_whitelist", "file,pipe")
+
+
+def _media_cmd(cmd: list) -> list:
+    """Return cmd with '-protocol_whitelist file,pipe' applied to every input.
+
+    ffmpeg: inserted right before each '-i'. ffprobe: inserted before the
+    trailing input path (or before a '--' separator preceding it).
+    """
+    cmd = [str(c) for c in cmd]
+    if len(cmd) < 2 or "-protocol_whitelist" in cmd:
+        return cmd
+    name = Path(cmd[0]).name.lower()
+    if "ffmpeg" not in name and "ffprobe" not in name:
+        return cmd
+    out: list[str] = []
+    saw_input_flag = False
+    for tok in cmd:
+        if tok == "-i":
+            out.extend(MEDIA_PROTOCOL_WHITELIST)
+            saw_input_flag = True
+        out.append(tok)
+    if not saw_input_flag:
+        # ffprobe-style positional input at the end.
+        idx = len(out) - 1
+        if idx >= 2 and out[idx - 1] == "--":
+            idx -= 1
+        out[idx:idx] = list(MEDIA_PROTOCOL_WHITELIST)
+    return out
+
+
+def _run_media(cmd, **kwargs):
+    return subprocess.run(_media_cmd(cmd), **kwargs)
+
+
+def _popen_media(cmd, **kwargs):
+    return subprocess.Popen(_media_cmd(cmd), **kwargs)
+
+
+
 def read_power_watts() -> float | None:
     """Read live system input power (Watts) from AppleSmartBattery via ioreg (no sudo)."""
     if sys.platform.startswith("linux"):
@@ -139,6 +181,7 @@ def staging_usage(staging_dir: str | Path, cap_gb: float, min_free_gb: float) ->
         p.mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
+    ensure_staging_marker(p)
 
     used_bytes = 0
     if p.exists():
@@ -328,7 +371,7 @@ def probe_media(ffprobe_bin: str, path: str | Path, timeout: int = 45) -> dict:
         "-show_format", "-show_streams", "-show_chapters",
         "-of", "json", str(path),
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    r = _run_media(cmd, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise RuntimeError(f"ffprobe failed ({r.returncode}): {(r.stderr or '').strip()[:300]}")
     data = json.loads(r.stdout or "{}")
@@ -470,7 +513,7 @@ def probe_frame_count(
     if probe_info.get("nb_frames") and int(probe_info["nb_frames"]) > 0:
         return int(probe_info["nb_frames"]), "metadata"
     try:
-        r = subprocess.run(
+        r = _run_media(
             [
                 ffprobe_bin, "-v", "error",
                 "-select_streams", "v:0",
@@ -1137,7 +1180,7 @@ def run_ffmpeg_encode(
     stop_event: threading.Event,
 ) -> tuple[int, str]:
     """Run ffmpeg with -progress pipe:1 parsing, live callbacks, and stall watchdog."""
-    proc = subprocess.Popen(
+    proc = _popen_media(
         cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -1393,7 +1436,7 @@ def run_decode_check(ffmpeg_bin: str, dst: str, duration: float, stop_event: thr
         if seg is not None:
             cmd += ["-ss", f"{ts:.2f}", "-t", f"{seg:.2f}"]
         cmd += ["-i", dst, "-f", "null", "-"]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        r = _run_media(cmd, capture_output=True, text=True, timeout=180)
         err_txt = (r.stderr or "").strip()
         # The null muxer warns when the *decoder's* output time base rounds two
         # frames onto the same DTS (common with ms-rounded source timestamps).
@@ -1444,7 +1487,7 @@ def _probe_video_start_offset(ffprobe_bin: str, src: str, dst: str) -> float:
             "-of", "json",
             str(path),
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+        r = _run_media(cmd, capture_output=True, text=True, timeout=45)
         if r.returncode != 0:
             return None
         data = json.loads(r.stdout or "{}")
@@ -1499,7 +1542,7 @@ def _decode_gray_window(
         "-vf", vf,
         "-f", "rawvideo", "-",
     ]
-    r = subprocess.run(cmd, capture_output=True, timeout=60)
+    r = _run_media(cmd, capture_output=True, timeout=60)
     if r.returncode != 0:
         err = (r.stderr or b"")[-200:]
         raise RuntimeError(err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err))
@@ -1543,7 +1586,7 @@ def _decode_gray_frames(
         "-fps_mode", "passthrough",
         "-f", "rawvideo", "-",
     ]
-    r = subprocess.run(cmd, capture_output=True, timeout=900)
+    r = _run_media(cmd, capture_output=True, timeout=900)
     if r.returncode != 0:
         err = (r.stderr or b"")[-200:]
         raise RuntimeError(err.decode("utf-8", "replace") if isinstance(err, bytes) else str(err))
@@ -1611,7 +1654,7 @@ def _detect_frame_offset(
 def _video_start_time(ffprobe_bin: str, path: str) -> float:
     """Video stream start_time in seconds (0.0 if unknown). Used with -copyts seeks."""
     try:
-        r = subprocess.run(
+        r = _run_media(
             [
                 ffprobe_bin, "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=start_time",
@@ -1652,7 +1695,7 @@ def _extract_frame_exact(ffmpeg_bin: str, video_path: str, ts: float, out_png: s
         "-q:v", "2",
         str(out_png),
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+    r = _run_media(cmd, capture_output=True, text=True, timeout=90)
     try:
         return r.returncode == 0 and os.path.exists(out_png) and os.path.getsize(out_png) > 0
     except OSError:
@@ -1690,7 +1733,7 @@ def _ffprobe_bin_for(ffmpeg_bin: str) -> str:
 
 def _probe_fps(ffprobe_bin: str, path: str) -> float:
     try:
-        r = subprocess.run(
+        r = _run_media(
             [
                 ffprobe_bin, "-v", "error", "-select_streams", "v:0",
                 "-show_entries", "stream=avg_frame_rate,r_frame_rate",
@@ -1753,7 +1796,6 @@ def _quick_pair_score(
     fine_dst = max(0.0, ts_dst - coarse_dst)
     abs_src = max(0.0, src_start + ts_src - 0.002)
     abs_dst = max(0.0, dst_start + ts_dst - 0.002)
-    esc_log = str(log_path).replace("\\", "\\\\").replace(":", "\\:")
     best = -1.0
     for norm in (
         f"fps={safe_fps:.6f},setpts=PTS-STARTPTS",
@@ -1767,16 +1809,16 @@ def _quick_pair_score(
         lavfi = (
             f"[0:v]trim=start={abs_dst:.3f}:duration={seg:.3f},{norm}[dist];"
             f"[1:v]trim=start={abs_src:.3f}:duration={seg:.3f},{norm}[ref];"
-            f"[dist][ref]libvmaf=log_fmt=json:log_path={esc_log}:n_threads=4"
+            f"[dist][ref]libvmaf=log_fmt=json:log_path={_vmaf_log_name(log_path)}:n_threads=4"
         )
         cmd = [
             ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
-            "-copyts", "-ss", f"{coarse_dst:.3f}", "-t", f"{fine_dst + seg + 2.0:.3f}", "-i", dst,
-            "-copyts", "-ss", f"{coarse_src:.3f}", "-t", f"{fine_src + seg + 2.0:.3f}", "-i", src,
+            "-copyts", "-ss", f"{coarse_dst:.3f}", "-t", f"{fine_dst + seg + 2.0:.3f}", "-i", os.path.abspath(dst),
+            "-copyts", "-ss", f"{coarse_src:.3f}", "-t", f"{fine_src + seg + 2.0:.3f}", "-i", os.path.abspath(src),
             "-lavfi", lavfi,
             "-f", "null", "-",
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        r = _run_media(cmd, capture_output=True, text=True, timeout=180, cwd=os.path.abspath(Path(log_path).parent))
         if r.returncode != 0 or not log_path.exists():
             continue
         try:
@@ -1930,7 +1972,6 @@ def run_vmaf_check(
         log_path = work_dir / f"vmaf_{idx}.json"
         if log_path.exists():
             log_path.unlink()
-        esc_log = str(log_path).replace("\\", "\\\\").replace(":", "\\:")
 
         ts_src = float(ts)
         ts_dst = max(0.0, ts_src + sync_offset_sec)
@@ -1949,16 +1990,16 @@ def run_vmaf_check(
             lavfi = (
                 f"[0:v]trim=start={abs_dst_shifted:.3f}:duration={seg:.3f},{norm}[dist];"
                 f"[1:v]trim=start={abs_src:.3f}:duration={seg:.3f},{norm}[ref];"
-                f"[dist][ref]libvmaf=log_fmt=json:log_path={esc_log}:n_threads=4"
+                f"[dist][ref]libvmaf=log_fmt=json:log_path={_vmaf_log_name(log_path)}:n_threads=4"
             )
             cmd = [
                 ffmpeg_bin, "-hide_banner", "-y",
-                "-copyts", "-ss", f"{coarse_dst:.3f}", "-t", f"{fine_dst + seg + 2.0:.3f}", "-i", dst,
-                "-copyts", "-ss", f"{coarse_src:.3f}", "-t", f"{fine_src + seg + 2.0:.3f}", "-i", src,
+                "-copyts", "-ss", f"{coarse_dst:.3f}", "-t", f"{fine_dst + seg + 2.0:.3f}", "-i", os.path.abspath(dst),
+                "-copyts", "-ss", f"{coarse_src:.3f}", "-t", f"{fine_src + seg + 2.0:.3f}", "-i", os.path.abspath(src),
                 "-lavfi", lavfi,
                 "-f", "null", "-",
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            r = _run_media(cmd, capture_output=True, text=True, timeout=600, cwd=os.path.abspath(Path(log_path).parent))
             if r.returncode != 0 or not log_path.exists():
                 raise RuntimeError(f"libvmaf sample {idx+1} failed (rc={r.returncode}): {(r.stderr or '')[-250:]}")
             data = json.loads(log_path.read_text())
@@ -2106,7 +2147,7 @@ def extract_comparison_frames(
 
 def _has_audio_stream(ffprobe_bin: str, path: str) -> bool:
     try:
-        r = subprocess.run(
+        r = _run_media(
             [
                 ffprobe_bin, "-v", "error", "-select_streams", "a:0",
                 "-show_entries", "stream=index", "-of", "csv=p=0", str(path),
@@ -2187,7 +2228,7 @@ def generate_preview_clip(
         "-shortest",
         str(tmp_path),
     ]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    r = _run_media(cmd, capture_output=True, text=True, timeout=180)
     if (r.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size < 512) and use_audio:
         # Audio trim can fail on odd streams; retry video-only rather than failing the preview.
         try:
@@ -2206,7 +2247,7 @@ def generate_preview_clip(
             "-shortest",
             str(tmp_path),
         ]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        r = _run_media(cmd, capture_output=True, text=True, timeout=180)
     if r.returncode != 0 or not tmp_path.exists() or tmp_path.stat().st_size < 512:
         try:
             if tmp_path.exists():
@@ -2222,27 +2263,178 @@ def generate_preview_clip(
     return out_path
 
 
+
+STAGING_MARKER = ".vd-staging"
+
+
+def ensure_staging_marker(staging_dir: str | Path) -> None:
+    """Create staging_dir if needed and mark it as ours with a .vd-staging file."""
+    root = Path(staging_dir)
+    try:
+        if root.is_symlink():
+            return
+        root.mkdir(parents=True, exist_ok=True)
+        marker = root / STAGING_MARKER
+        if marker.is_symlink() or marker.exists():
+            return
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(marker), flags, 0o644)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("Video Dehydrator staging directory\n")
+    except OSError:
+        pass
+
+
+def _default_staging_dir() -> Path:
+    cfg_path = Path(__file__).resolve().parents[2] / "config.toml"
+    try:
+        cfg = vdcfg.load_config(cfg_path)
+        return Path(vdcfg.encode_config(cfg)["staging_dir"])
+    except Exception:
+        return Path.home() / "vd" / "work"
+
+
+def _is_within(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
+def _copy_staged_exclusive(staged_path: Path, tmp_path: Path) -> None:
+    """Copy staged encode to tmp_path without following symlinks at tmp_path.
+
+    Uses O_CREAT|O_EXCL|O_NOFOLLOW so a pre-planted symlink or file at the
+    predictable temp name cannot redirect the write. A stale regular file left
+    by an interrupted swap is removed once and the exclusive create retried.
+    """
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    try:
+        fd = os.open(str(tmp_path), flags, 0o644)
+    except FileExistsError:
+        if tmp_path.is_symlink() or not tmp_path.is_file():
+            raise RuntimeError(f"refusing to overwrite existing temp path: {tmp_path}")
+        tmp_path.unlink()
+        fd = os.open(str(tmp_path), flags, 0o644)
+    except OSError as e:
+        raise RuntimeError(f"could not create temp file {tmp_path}: {e}")
+    try:
+        src_fd = os.open(str(staged_path), os.O_RDONLY | nofollow)
+        with os.fdopen(src_fd, "rb") as inp, os.fdopen(fd, "wb") as out:
+            fd = -1
+            shutil.copyfileobj(inp, out, 1024 * 1024)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
 def _target_path_for(orig_path: Path) -> Path:
     if orig_path.suffix.lower() == ".mkv":
         return orig_path
     return orig_path.with_suffix(".mkv")
 
 
-def swap_job(conn: sqlite3.Connection, job_id: int) -> dict:
-    """Safely swap staged encode onto NAS, moving original to .vd-originals/."""
+def swap_job(
+    conn: sqlite3.Connection,
+    job_id: int,
+    allow_internal_states: bool = False,
+    staging_dir: str | Path | None = None,
+) -> dict:
+    """Safely swap staged encode onto NAS, moving original to .vd-originals/.
+
+    Web callers leave allow_internal_states=False, so only 'awaiting_review'
+    jobs can be swapped. The encode daemon's auto-approve passes True, which
+    also permits its own in-progress 'validating'/'running' job.
+
+    The job is claimed atomically (state -> 'swapping') before any file is
+    touched, so concurrent approvals cannot swap the same job twice.
+    """
     row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     if not row:
         raise ValueError(f"job {job_id} not found")
     job = dict(row)
-    if job["state"] not in ("awaiting_review", "validating", "running"):
+    allowed = ("awaiting_review", "validating", "running") if allow_internal_states else ("awaiting_review",)
+    if job["state"] not in allowed:
         raise ValueError(f"job {job_id} is in state '{job['state']}', cannot swap")
+    prev_state = str(job["state"])
+    def _claim():
+        if allow_internal_states:
+            # Encode daemon auto-approve: its own job may still be 'validating'/'running'.
+            cur = conn.execute(
+                "UPDATE jobs SET state = 'swapping' WHERE id = ? AND state IN ('awaiting_review', 'validating', 'running')",
+                (job_id,),
+            )
+        else:
+            cur = conn.execute(
+                "UPDATE jobs SET state = 'swapping' WHERE id = ? AND state = 'awaiting_review'",
+                (job_id,),
+            )
+        return cur.rowcount
+
+    if vddb.run_write(conn, _claim) != 1:
+        raise ValueError(f"job {job_id} is no longer awaiting approval (already being swapped or changed)")
+
+    progress = {"replaced": False}
+    try:
+        return _swap_claimed_job(conn, job_id, job, staging_dir, progress)
+    except Exception:
+        # Roll the claim back to the prior state, but only if the staged file
+        # has not already replaced the target (otherwise the swap is on disk
+        # and the job must not look approvable again).
+        if not progress["replaced"]:
+            def _restore():
+                conn.execute(
+                    "UPDATE jobs SET state = ? WHERE id = ? AND state = 'swapping'",
+                    (prev_state, job_id),
+                )
+            try:
+                vddb.run_write(conn, _restore)
+            except Exception:
+                pass
+        raise
+
+
+def _swap_claimed_job(conn, job_id, job, staging_dir, progress) -> dict:
+
 
     orig_path = Path(job["path"])
     staged_path = Path(job["staged_path"] or "")
+    if orig_path.is_symlink():
+        raise RuntimeError(f"original path is a symlink; refusing to swap: {orig_path}")
     if not orig_path.exists():
         raise FileNotFoundError(f"original file missing: {orig_path}")
+    if not orig_path.is_file():
+        raise RuntimeError(f"original path is not a regular file: {orig_path}")
+    if not job["staged_path"]:
+        raise FileNotFoundError(f"staged encode missing: {staged_path}")
+    if staged_path.is_symlink():
+        raise RuntimeError(f"staged encode is a symlink; refusing to swap: {staged_path}")
     if not staged_path.exists():
         raise FileNotFoundError(f"staged encode missing: {staged_path}")
+    if not staged_path.is_file():
+        raise RuntimeError(f"staged encode is not a regular file: {staged_path}")
+
+    staging_root = Path(staging_dir) if staging_dir else _default_staging_dir()
+    real_root = Path(os.path.realpath(staging_root))
+    real_staged = Path(os.path.realpath(staged_path))
+    if real_staged == real_root or not _is_within(real_staged, real_root):
+        raise RuntimeError(f"staged encode is outside the staging directory; refusing to swap: {staged_path}")
+    if staged_path.parent.name != str(int(job_id)):
+        raise RuntimeError(f"staged encode is not in this job's staging folder; refusing to swap: {staged_path}")
+
+    # Refuse if the source changed since the job recorded its size.
+    recorded_size = job.get("orig_bytes")
+    if recorded_size is None:
+        recorded_size = job.get("bytes_before")
+    if recorded_size is not None:
+        cur_size = orig_path.stat().st_size
+        if int(cur_size) != int(recorded_size):
+            raise RuntimeError(
+                f"original file size changed since this job started "
+                f"({int(recorded_size)} -> {cur_size} bytes); refusing to swap: {orig_path}"
+            )
 
     staged_size = staged_path.stat().st_size
     if staged_size <= 0:
@@ -2250,8 +2442,15 @@ def swap_job(conn: sqlite3.Connection, job_id: int) -> dict:
 
     orig_dir = orig_path.parent
     target_path = _target_path_for(orig_path)
+    if target_path != orig_path and os.path.lexists(target_path):
+        raise RuntimeError(
+            f"Cannot swap: converting {orig_path.name} would overwrite an existing file {target_path}. "
+            "Move or rename that file, then retry Approve."
+        )
     tmp_path = orig_dir / f".vd-tmp.{job_id}.{target_path.name}"
     originals_dir = orig_dir / ".vd-originals"
+    if originals_dir.is_symlink():
+        raise RuntimeError(f".vd-originals is a symlink; refusing to swap: {originals_dir}")
 
     # Graceful pre-swap NFS writability check before copying anything over NFS.
     dir_ok, perm_info = check_dir_writable(orig_dir)
@@ -2275,11 +2474,13 @@ def swap_job(conn: sqlite3.Connection, job_id: int) -> dict:
         )
 
     backup_path = originals_dir / orig_path.name
-    if backup_path.exists():
+    if os.path.lexists(backup_path):
         backup_path = originals_dir / f"{orig_path.stem}.vd{job_id}{orig_path.suffix}"
+    if backup_path.is_symlink():
+        raise RuntimeError(f"backup destination is a symlink; refusing to swap: {backup_path}")
 
     try:
-        shutil.copyfile(staged_path, tmp_path)
+        _copy_staged_exclusive(staged_path, tmp_path)
         if tmp_path.stat().st_size != staged_size:
             raise RuntimeError("copied temp file size mismatch")
     except Exception:
@@ -2291,11 +2492,14 @@ def swap_job(conn: sqlite3.Connection, job_id: int) -> dict:
         raise
 
     originals_dir.mkdir(exist_ok=True)
+    if originals_dir.is_symlink():
+        raise RuntimeError(f".vd-originals is a symlink; refusing to swap: {originals_dir}")
     moved_orig = False
     try:
         shutil.move(str(orig_path), str(backup_path))
         moved_orig = True
         os.replace(str(tmp_path), str(target_path))
+        progress["replaced"] = True
     except Exception:
         if moved_orig and backup_path.exists() and not orig_path.exists():
             try:
@@ -2405,11 +2609,29 @@ def undo_job(conn: sqlite3.Connection, job_id: int) -> dict:
 
     orig_path = Path(job["path"])
     backup_path = Path(job["orig_backup_path"] or "")
+    if not job["orig_backup_path"] or not is_original_backup_path(backup_path):
+        raise RuntimeError(f"backup path is not inside a .vd-originals folder; refusing to undo: {backup_path}")
+    if backup_path.parent.is_symlink():
+        raise RuntimeError(f".vd-originals is a symlink; refusing to undo: {backup_path.parent}")
+    if backup_path.is_symlink():
+        raise RuntimeError(f"backup file is a symlink; refusing to undo: {backup_path}")
     if not backup_path.exists():
         raise FileNotFoundError(f"backup file missing: {backup_path}")
+    if not backup_path.is_file():
+        raise RuntimeError(f"backup path is not a regular file; refusing to undo: {backup_path}")
 
     target_path = _target_path_for(orig_path)
+    if target_path.is_symlink():
+        raise RuntimeError(f"current file is a symlink; refusing to undo: {target_path}")
+    if orig_path.is_symlink():
+        raise RuntimeError(f"original path is a symlink; refusing to undo: {orig_path}")
+    if target_path != orig_path and os.path.lexists(orig_path):
+        raise RuntimeError(
+            f"Cannot undo: restoring {orig_path.name} would overwrite an existing file. Move it aside, then retry Undo."
+        )
     undo_tmp = target_path.parent / f".vd-undo-tmp.{job_id}.{target_path.name}"
+    if undo_tmp.is_symlink():
+        raise RuntimeError(f"undo temp path is a symlink; refusing to undo: {undo_tmp}")
 
     moved_target = False
     try:
@@ -2564,6 +2786,11 @@ def _stop_worker_if_running(db_path: Path, conn: sqlite3.Connection) -> dict:
     """Send SIGTERM to running vd-encode worker if any, wait briefly for exit."""
     import signal as _sig
     lock_path = db_path.parent / "encode.lock"
+    # Only signal a PID while a live worker actually holds encode.lock.
+    # Otherwise the PID in the lock file / encode_status may be stale and reused
+    # by an unrelated process.
+    if not encode_lock_held(lock_path):
+        return {"stopped": False, "pid": None, "reason": "encode lock is not held"}
     pid: int | None = None
     if lock_path.exists():
         try:
@@ -2574,7 +2801,7 @@ def _stop_worker_if_running(db_path: Path, conn: sqlite3.Connection) -> dict:
         row = conn.execute("SELECT pid FROM encode_status WHERE id = 1").fetchone()
         if row and row["pid"]:
             pid = int(row["pid"])
-    if not pid or not pid_is_alive(pid):
+    if not pid or pid <= 1 or pid == os.getpid() or not pid_is_alive(pid):
         return {"stopped": False, "pid": None}
     try:
         os.kill(pid, _sig.SIGTERM)
@@ -2657,22 +2884,29 @@ def perform_reset(
 
     if do_all_jobs:
         summary["jobs_removed"] = int(conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
-        if staging_root.exists():
+        if staging_root.exists() and staging_root.is_dir() and not staging_root.is_symlink():
+            numeric_dirs = []
             for child in sorted(staging_root.iterdir()):
-                summary["staging_dirs_removed"].append(str(child))
+                # Only numeric per-job directories that are real directories.
+                if child.name.isdigit() and not child.is_symlink() and child.is_dir():
+                    numeric_dirs.append(child)
+            marker = staging_root / STAGING_MARKER
+            has_marker = marker.is_file() and not marker.is_symlink()
+            if not has_marker and not numeric_dirs:
+                summary["staging_cleanup_skipped"] = (
+                    "staging_dir has no .vd-staging marker and no numeric job directories; left untouched"
+                )
+            else:
+                for child in numeric_dirs:
+                    summary["staging_dirs_removed"].append(str(child))
         if not dry_run:
             if db_path:
                 summary["worker_stopped"] = _stop_worker_if_running(Path(db_path), conn)
             conn.execute("DELETE FROM jobs")
             for p_str in summary["staging_dirs_removed"]:
                 p = Path(p_str)
-                if p.is_dir():
+                if p.name.isdigit() and p.is_dir() and not p.is_symlink() and p.parent == staging_root:
                     shutil.rmtree(p, ignore_errors=True)
-                else:
-                    try:
-                        p.unlink()
-                    except OSError:
-                        pass
             vddb.set_encode_status(
                 conn, pid=None, state="idle", job_id=None, current_path=None,
                 stage="idle", progress_pct=None, fps=None, speed=None, eta_sec=None,
@@ -2720,6 +2954,19 @@ def perform_reset(
 
 
 
+
+def _vmaf_log_name(log_path: Path) -> str:
+    """Relative libvmaf log filename; ffmpeg runs with cwd=log_path.parent.
+
+    Keeps staging_dir out of the filtergraph string entirely, so characters in
+    the staging path (':', ',', '[', quotes, backslashes) cannot alter the graph.
+    """
+    name = Path(log_path).name
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", name or ""):
+        raise RuntimeError(f"unsafe VMAF log filename: {name!r}")
+    return name
+
+
 def _score_clip_vmaf(
     ffmpeg_bin: str,
     src_clip: Path,
@@ -2739,15 +2986,15 @@ def _score_clip_vmaf(
                 pass
         dist_f = f"[0:v]trim=start_frame={shift_dist},setpts=N/({fps_val:.6f}*TB)[dist]" if shift_dist > 0 else f"[0:v]setpts=N/({fps_val:.6f}*TB)[dist]"
         ref_f = f"[1:v]trim=start_frame={shift_ref},setpts=N/({fps_val:.6f}*TB)[ref]" if shift_ref > 0 else f"[1:v]setpts=N/({fps_val:.6f}*TB)[ref]"
-        flt = f"{dist_f};{ref_f};[dist][ref]libvmaf=log_fmt=json:log_path={log_json}:n_threads=4"
+        flt = f"{dist_f};{ref_f};[dist][ref]libvmaf=log_fmt=json:log_path={_vmaf_log_name(log_json)}:n_threads=4"
         cmd = [
             ffmpeg_bin, "-hide_banner", "-v", "error",
-            "-i", str(dst_clip),
-            "-i", str(src_clip),
+            "-i", os.path.abspath(dst_clip),
+            "-i", os.path.abspath(src_clip),
             "-lavfi", flt,
             "-f", "null", "-",
         ]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        proc = _popen_media(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, cwd=os.path.abspath(Path(log_json).parent))
         t0 = time.time()
         while proc.poll() is None:
             if stop_event is not None and stop_event.is_set():
@@ -2865,7 +3112,7 @@ def analyze_file_for_encode(
                 "-avoid_negative_ts", "make_zero",
                 str(src_clip),
             ]
-            r = subprocess.run(ext_cmd, capture_output=True, text=True, timeout=60)
+            r = _run_media(ext_cmd, capture_output=True, text=True, timeout=60)
             if r.returncode != 0 or not src_clip.exists() or src_clip.stat().st_size <= 0:
                 continue
             c_bytes = src_clip.stat().st_size
@@ -2913,7 +3160,7 @@ def analyze_file_for_encode(
                     preset_speed_override=cand_speed,
                     video_only=True,
                 )
-                proc = subprocess.Popen(enc_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                proc = _popen_media(enc_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
                 t_enc = time.time()
                 while proc.poll() is None:
                     if cancel_event is not None and cancel_event.is_set():
@@ -3086,6 +3333,7 @@ def process_job(
     tune = (job.get("tune") or "").strip()
 
     staging_root = Path(enc_cfg["staging_dir"])
+    ensure_staging_marker(staging_root)
     work_dir = staging_root / str(job_id)
     work_dir.mkdir(parents=True, exist_ok=True)
     stem = Path(src).stem
@@ -3600,7 +3848,7 @@ def process_job(
             return "awaiting_review"
         _update_status("swapping", 100.0, None, None, None, band_reason or "Auto-approved — swapping onto NAS")
         try:
-            swap_job(conn, job_id)
+            swap_job(conn, job_id, allow_internal_states=True, staging_dir=enc_cfg["staging_dir"])
         except (PermissionError, OSError) as e:
             try:
                 conn.rollback()

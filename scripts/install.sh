@@ -424,7 +424,17 @@ FFMPEG_BIN="$(command -v ffmpeg 2>/dev/null || printf '/opt/homebrew/bin/ffmpeg'
 FFPROBE_BIN="$(command -v ffprobe 2>/dev/null || printf '/opt/homebrew/bin/ffprobe')"
 fi
 RUN_USER="${USER:-$(id -un)}"
-RUN_HOME="${HOME:-$(eval echo "~$RUN_USER")}"
+RUN_HOME="${HOME:-}"
+if [ -z "$RUN_HOME" ]; then
+  # Look up the user's home without eval.
+  if command -v getent >/dev/null 2>&1; then
+    RUN_HOME="$(getent passwd "$RUN_USER" | cut -d: -f6)"
+  fi
+  if [ -z "$RUN_HOME" ] && command -v dscl >/dev/null 2>&1; then
+    RUN_HOME="$(dscl . -read "/Users/$RUN_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+  fi
+  [ -n "$RUN_HOME" ] || RUN_HOME="/home/$RUN_USER"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Configuration
@@ -788,7 +798,7 @@ sd_arg() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/
 render_systemd_unit() {
   local unit="$1" kind="$2" out="$3"
   local svc type="simple" extra="" lifecycle="" install="" user_line="" wanted="default.target"
-  local repo path_env
+  local repo path_env log_lines=""
   repo="$(sd_escape "$REPO_DIR")"
   if [ "$unit" = "vd-scan.timer" ]; then
     cat > "$out" <<EOF
@@ -807,6 +817,13 @@ EOF
   fi
   svc="${unit#vd-}"
   svc="${svc%.service}"
+  # System units run as root before dropping privileges, so let them log to the
+  # journal instead of opening files in a user-writable folder. User units keep files.
+  if [ "$kind" != "system" ]; then
+    log_lines="StandardOutput=append:$repo/$svc.log
+StandardError=append:$repo/$svc.err
+"
+  fi
   if [ "$kind" = "system" ]; then
     user_line="User=$RUN_USER
 "
@@ -856,8 +873,8 @@ ${user_line}WorkingDirectory=$repo
 Environment="PATH=$path_env"
 Environment=PYTHONUNBUFFERED=1
 ExecStart=$(sd_arg "$PYTHON_BIN") -u $(sd_arg "$REPO_DIR/bin/vd-$svc") --config $(sd_arg "$CONFIG")$extra
-StandardOutput=append:$repo/$svc.log
-StandardError=append:$repo/$svc.err
+${log_lines}NoNewPrivileges=true
+PrivateTmp=true
 $lifecycle
 $install
 EOF

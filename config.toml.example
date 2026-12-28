@@ -9,9 +9,13 @@ ffprobe = "/opt/homebrew/bin/ffprobe"
 handbrake = ""                         # legacy, unused
 
 [web]
-# The UI has no authentication; bind to a trusted network only.
-host = "0.0.0.0"
+# The UI has no authentication. Default is localhost only.
+# To reach the dashboard from other machines on your trusted LAN, set bind = "0.0.0.0".
+# vd-web only answers requests whose Host header is localhost, a private/LAN IP,
+# this machine's own hostname, or a name listed in allowed_hosts (DNS-rebinding protection).
+bind = "127.0.0.1"
 port = 8090
+# allowed_hosts = ["vd.example.lan"]
 
 [scan]
 # Media roots to scan. Local folders or NFS mounts.

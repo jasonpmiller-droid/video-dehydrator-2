@@ -251,7 +251,8 @@ def probe_file(ffprobe: str, path: str, timeout: float | None = 30.0) -> Probe:
     """
     try:
         run = subprocess.run(
-            [ffprobe, "-v", "error", "-show_format", "-show_streams",
+            [ffprobe, "-v", "error", "-protocol_whitelist", "file,pipe",
+             "-show_format", "-show_streams",
              "-print_format", "json", "--", path],
             capture_output=True, text=True, timeout=timeout,
         )
