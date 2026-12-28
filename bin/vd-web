@@ -123,6 +123,11 @@ HTML = r"""<!DOCTYPE html>
   h1 { font-size:20px; margin:0; }
   h2 { font-size:14px; color:var(--muted); margin:22px 0 8px; text-transform:uppercase; letter-spacing:.5px; }
   header { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-bottom:12px; }
+  .header-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin-left:auto; }
+  .header-actions #refreshed { font-size:12px; white-space:nowrap; }
+  .header-actions .btn { flex:none; white-space:nowrap; }
+  #hdr-start-encode.running { opacity:.7; }
+  #hdr-start-encode.draining { border-color:var(--accent); color:var(--accent); }
   .muted { color:var(--muted); }
   .mono { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
   .spacer { flex:1; }
@@ -393,8 +398,11 @@ HTML = r"""<!DOCTYPE html>
   <span class="pill" id="scanpill">scan: …</span>
   <span class="muted" id="scaninfo"></span>
   <span class="spacer"></span>
-  <button class="btn primary" id="scannow">Scan now</button>
-  <span class="muted" id="refreshed"></span>
+  <div class="header-actions">
+    <span class="muted" id="refreshed"></span>
+    <button class="btn primary" id="scannow">Scan now</button>
+    <button class="btn green" id="hdr-start-encode" title="Resume claiming queued jobs.">Start Encode</button>
+  </div>
 </header>
 
 <div id="scanbanner" class="banner err" hidden></div>
@@ -1071,6 +1079,41 @@ function renderWorkersWidget(){
   wireWorkersCard();
 }
 
+function renderHeaderStartEncode(st){
+  const btn = $("hdr-start-encode");
+  if (!btn) return;
+  btn.classList.remove("running", "draining");
+  if (!st || ENC_STATUS_FAILED) {
+    btn.disabled = true;
+    btn.textContent = "Start Encode";
+    btn.title = "Encode status unavailable";
+    return;
+  }
+  const w = st.worker || {};
+  const running = st.daemon_online != null ? !!st.daemon_online : !!w.running;
+  const paused = !!st.worker_paused || !!w.paused;
+  const draining = !paused && (!!st.worker_draining || !!w.draining);
+  btn.textContent = "Start Encode";
+  if (paused || !running) {
+    btn.disabled = false;
+    btn.title = paused
+      ? "Resume claiming queued jobs."
+      : "Clear pause so vd-encode can claim queued jobs. Start the vd-encode daemon if it is offline.";
+    return;
+  }
+  if (draining) {
+    // Encoding tab uses Keep Running to cancel a finish-and-stop. Keep the
+    // header button from duplicating that control while the worker is finishing.
+    btn.disabled = true;
+    btn.classList.add("draining");
+    btn.title = "Finishing the current encode, then pausing. Open Encoding and click Keep Running to resume.";
+    return;
+  }
+  btn.disabled = true;
+  btn.classList.add("running");
+  btn.title = "Worker is already running.";
+}
+
 function renderStatus(st){
   const sc = st.scan || {};
   const pill = $("scanpill");
@@ -1658,6 +1701,7 @@ function renderEncodeStatus(st){
   const isPaused = wPaused || !!w.paused;
   const isDraining = !isPaused && (wDraining || !!w.draining);
   $("enc-start").disabled = !!w.running && !isPaused;
+  renderHeaderStartEncode(st);
   $("enc-stop").disabled = !w.running || isPaused;
   const drainBtn = $("enc-drain");
   const drainCancelBtn = $("enc-drain-cancel");
@@ -1702,6 +1746,7 @@ async function pollEncodeStatus(){
     renderEncodeStatus(st);
   } catch(e) { ENC_STATUS_FAILED = true; }
   renderWorkersWidget();
+  renderHeaderStartEncode(LAST_ENC_STATUS);
 }
 
 ENC.jobsById = {};
@@ -2052,10 +2097,12 @@ document.body.addEventListener("click", (ev) => {
   else if (a === "prio") act("/api/priority", { path, priority: parseInt(b.dataset.v) });
 });
 
-$("enc-start").onclick = async () => {
+async function startWorker(){
   try { const r = await api("/api/encode/start", {}); toast(r.message || "Worker started"); await pollEncodeStatus(); }
   catch(e) { toast(e.message, true); }
-};
+}
+$("enc-start").onclick = startWorker;
+$("hdr-start-encode").onclick = startWorker;
 $("enc-drain").onclick = async () => {
   try { const r = await api("/api/encode/drain", {}); toast(r.message || "Finishing current encode, then pausing"); await pollEncodeStatus(); }
   catch(e) { toast(e.message, true); }

@@ -239,6 +239,20 @@ class WebDrainApiTests(unittest.TestCase):
         self.assertIn("cfg-enc-maxhw", html)
         self.assertIn("cfg-enc-maxcpu", html)
 
+    def test_html_header_places_updated_then_scan_then_start_encode(self):
+        status, html = self._req("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn('id="hdr-start-encode"', html)
+        self.assertIn("Start Encode", html)
+        i_ref = html.find('id="refreshed"')
+        i_scan = html.find('id="scannow"')
+        i_start = html.find('id="hdr-start-encode"')
+        self.assertGreater(i_ref, 0)
+        self.assertGreater(i_scan, i_ref)
+        self.assertGreater(i_start, i_scan)
+        self.assertIn('id="enc-start"', html)
+        self.assertIn("Start Worker", html)
+
     def test_drain_requires_csrf(self):
         status, body = self._req("POST", "/api/encode/drain", csrf=False)
         self.assertEqual(status, 403)
